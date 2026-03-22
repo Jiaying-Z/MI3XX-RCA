@@ -116,3 +116,35 @@ def quantify_total_contributions(
         "yield_contribution_soic_qty": float(yield_soic),
         "yield_contribution_interposer_qty": float(yield_interposer),
     }
+
+
+def apply_pure_demand_override(
+    signals: dict[str, Any],
+    contribution: dict[str, float],
+) -> dict[str, float]:
+    """Force contribution split for pure demand-driven cases.
+
+    Business rule:
+    - If CT and weekly yields are unchanged, small residual differences are
+      treated as round-up artifacts from staged calculations.
+    - Entire quantity delta is attributed to demand.
+    """
+
+    out = dict(contribution)
+    old_soic = float(signals.get("old_soic_wafer_qty", float("nan")))
+    new_soic = float(signals.get("new_soic_wafer_qty", float("nan")))
+    old_interposer = float(signals.get("old_interposer_qty", float("nan")))
+    new_interposer = float(signals.get("new_interposer_qty", float("nan")))
+
+    total_soic_delta = float(out.get("total_soic_qty_delta", safe_abs_delta(old_soic, new_soic)))
+    total_interposer_delta = float(
+        out.get("total_interposer_qty_delta", safe_abs_delta(old_interposer, new_interposer))
+    )
+
+    out["demand_contribution_soic_qty"] = float(total_soic_delta)
+    out["demand_contribution_interposer_qty"] = float(total_interposer_delta)
+    out["yield_contribution_soic_qty"] = 0.0
+    out["yield_contribution_interposer_qty"] = 0.0
+    out["ct_shift_soic_qty"] = 0.0
+    out["ct_shift_interposer_qty"] = 0.0
+    return out

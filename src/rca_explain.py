@@ -87,14 +87,24 @@ def build_explanation(
             f"yield={_fmt_num(evidence.get('yield_contribution_interposer_qty', float('nan')))}, "
             f"CT-shift={_fmt_num(evidence.get('ct_shift_interposer_qty', float('nan')))}."
         ),
+        (
+            "- Demand context is calendar-based (quarter_code/month_code/week_code); "
+            "impact landing is output-month-based (soic_out_month for SOIC, "
+            "cowos_out_month for Interposer)."
+        ),
     ]
+
+    if bool(evidence.get("pure_demand_override_applied", False)):
+        lines.append(
+            "- Pure demand override applied: CT and weekly yields are unchanged; "
+            "small residual differences are treated as round-up artifacts."
+        )
 
     if bool(evidence.get("timing_shift_detected")):
         lines.append(
             (
                 f"- CT timing shift detected: {evidence.get('shift_direction')} "
-                f"({evidence.get('shift_from_quarter')} -> {evidence.get('shift_to_quarter')}), "
-                f"start week={evidence.get('shift_start_week')}."
+                f"({evidence.get('shift_from_quarter')} -> {evidence.get('shift_to_quarter')})."
             )
         )
     else:

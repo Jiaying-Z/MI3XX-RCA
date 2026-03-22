@@ -123,9 +123,41 @@ class TestRCAEngine(unittest.TestCase):
         self.assertIn("yield_contribution_soic_qty", out.columns)
         self.assertIn("ct_shift_soic_qty", out.columns)
         self.assertIn("changed_yield_weeks", out.columns)
+        self.assertIn("soic_shift_from_month", out.columns)
+        self.assertIn("soic_shift_to_month", out.columns)
+        self.assertIn("cowos_shift_from_month", out.columns)
+        self.assertIn("cowos_shift_to_month", out.columns)
         self.assertNotIn("demand_score", out.columns)
         self.assertNotIn("yield_score", out.columns)
         self.assertNotIn("ct_score", out.columns)
+
+    def test_pure_demand_override_sets_residual_to_zero(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                # CT unchanged, yields unchanged; small qty residual from stage rounding.
+                self._row("old_report", "P1B", 202603, 20260301, 1000.0, 155.0, 481.0, 202601, 202604),
+                self._row("new_report", "P1B", 202603, 20260301, 5.5, 2.0, 0.0, 202601, 202604),
+            ]
+        )
+        comparison_df = self._comparison("P1B", 202603, 1000.0, 5.5)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+        )
+
+        row = out.iloc[0]
+        self.assertEqual(str(row["final_driver_family"]), "Demand")
+        self.assertTrue(bool(row["pure_demand_override_applied"]))
+        self.assertTrue(bool(row["ct_unchanged_all"]))
+        self.assertTrue(bool(row["yield_unchanged_all"]))
+        self.assertEqual(float(row["yield_contribution_soic_qty"]), 0.0)
+        self.assertEqual(float(row["yield_contribution_interposer_qty"]), 0.0)
+        self.assertEqual(float(row["ct_shift_soic_qty"]), 0.0)
+        self.assertEqual(float(row["ct_shift_interposer_qty"]), 0.0)
 
     def test_no_false_ct_driver_when_ct_fields_unchanged(self) -> None:
         detail_df = pd.DataFrame(

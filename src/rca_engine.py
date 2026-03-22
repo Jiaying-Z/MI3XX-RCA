@@ -8,7 +8,7 @@ from typing import Any
 import pandas as pd
 
 from .rca_config import RCAConfig
-from .rca_contribution import quantify_total_contributions
+from .rca_contribution import apply_pure_demand_override, quantify_total_contributions
 from .rca_ct import compare_ct_fields, detect_ct_shift
 from .rca_explain import build_explanation
 from .rca_extract import (
@@ -42,6 +42,11 @@ def _build_conclusion(evidence: dict[str, Any]) -> str:
     shift_to = evidence.get("shift_to_quarter")
 
     if family == "Demand":
+        if bool(evidence.get("pure_demand_override_applied", False)):
+            return (
+                "The quarter variance is pure demand-driven. CT fields are unchanged and weekly "
+                "yield fields are unchanged; small residual differences are treated as round-up artifacts."
+            )
         return (
             "The quarter variance is demand-driven: demand, SOIC wafer qty, and "
             "interposer qty moved in-line within tolerance, with no material CT/yield change."
@@ -96,6 +101,15 @@ def run_rca_for_case(
     classification = classify_driver_family(demand_rule, yield_rule, ct_rule)
 
     contribution = quantify_total_contributions(signals, ct_shift, config)
+    pure_demand_override_applied = bool(demand_rule.get("is_pure_demand", False))
+    if pure_demand_override_applied:
+        contribution = apply_pure_demand_override(signals, contribution)
+        # Hard override for pure demand cases.
+        classification = {"detected_families": ["Demand"], "final_driver_family": "Demand"}
+        ct_shift["timing_shift_detected"] = False
+        ct_shift["shift_direction"] = "none"
+        ct_shift["shift_from_quarter"] = None
+        ct_shift["shift_to_quarter"] = None
 
     stage_hints = {
         "Demand": "demand",
@@ -124,6 +138,9 @@ def run_rca_for_case(
     evidence.update(ct_shift)
 
     evidence["ct_changed"] = bool(ct_compare.get("ct_changed", False))
+    evidence["ct_unchanged_all"] = bool(demand_rule.get("no_ct_change", not evidence["ct_changed"]))
+    evidence["yield_unchanged_all"] = bool(demand_rule.get("no_yield_change", not yield_info.get("yield_changed", False)))
+    evidence["pure_demand_override_applied"] = pure_demand_override_applied
     evidence["changed_ct_fields"] = ct_compare.get("changed_ct_fields", [])
     evidence["changed_ct_stages"] = ct_compare.get("changed_ct_stages", [])
     evidence["changed_yield_fields"] = yield_info.get("changed_yield_fields", [])
@@ -237,6 +254,10 @@ def run_rca_tables_for_all_flagged_cases(
                 "ct_shift_soic_qty": evidence["ct_shift_soic_qty"],
                 "ct_shift_interposer_qty": evidence["ct_shift_interposer_qty"],
                 "shift_start_week": evidence["shift_start_week"],
+                "soic_shift_from_month": evidence["soic_shift_from_month"],
+                "soic_shift_to_month": evidence["soic_shift_to_month"],
+                "cowos_shift_from_month": evidence["cowos_shift_from_month"],
+                "cowos_shift_to_month": evidence["cowos_shift_to_month"],
                 "shift_from_quarter": evidence["shift_from_quarter"],
                 "shift_to_quarter": evidence["shift_to_quarter"],
                 "shift_direction": evidence["shift_direction"],
@@ -304,9 +325,16 @@ def run_rca_for_all_flagged_cases(
         "changed_yield_weeks",
         "timing_shift_detected",
         "shift_direction",
+        "soic_shift_from_month",
+        "soic_shift_to_month",
+        "cowos_shift_from_month",
+        "cowos_shift_to_month",
         "shift_start_week",
         "shift_from_quarter",
         "shift_to_quarter",
+        "ct_unchanged_all",
+        "yield_unchanged_all",
+        "pure_demand_override_applied",
         "demand_contribution_soic_qty",
         "demand_contribution_interposer_qty",
         "yield_contribution_soic_qty",
