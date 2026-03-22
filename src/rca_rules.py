@@ -1,0 +1,198 @@
+"""Deterministic rule engine for RCA driver-family classification."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .rca_config import RCAConfig
+from .rca_signals import is_nan
+
+
+def _material_demand_change(signals: dict[str, Any], config: RCAConfig) -> bool:
+    demand_pct = signals.get("demand_delta_pct", float("nan"))
+    old_demand = signals.get("old_demand", float("nan"))
+    new_demand = signals.get("new_demand", float("nan"))
+
+    if (not is_nan(demand_pct)) and abs(float(demand_pct)) >= config.flag_threshold_pct:
+        return True
+    if is_nan(old_demand) or is_nan(new_demand):
+        return False
+    return (float(old_demand) == 0 and float(new_demand) != 0) or (
+        float(old_demand) != 0 and float(new_demand) == 0
+    )
+
+
+def _pct_gap(a: float, b: float) -> float:
+    if is_nan(a) or is_nan(b):
+        return float("nan")
+    return abs(float(a) - float(b))
+
+
+def detect_demand_driver(
+    signals: dict[str, Any],
+    ct_info: dict[str, Any],
+    yield_info: dict[str, Any],
+    config: RCAConfig,
+) -> dict[str, Any]:
+    """Apply deterministic demand-driven rule set."""
+
+    demand_pct = signals.get("demand_delta_pct", float("nan"))
+    soic_pct = signals.get("soic_qty_delta_pct", float("nan"))
+    interposer_pct = signals.get("interposer_qty_delta_pct", float("nan"))
+
+    gap_soic = _pct_gap(demand_pct, soic_pct)
+    gap_interposer = _pct_gap(demand_pct, interposer_pct)
+
+    aligned = (
+        (not is_nan(gap_soic))
+        and (not is_nan(gap_interposer))
+        and gap_soic <= config.demand_match_tolerance_pct
+        and gap_interposer <= config.demand_match_tolerance_pct
+    )
+    no_ct_change = not bool(ct_info.get("ct_changed", False))
+    no_yield_change = not bool(yield_info.get("yield_changed", False))
+    demand_material = _material_demand_change(signals, config)
+
+    is_demand = bool(demand_material and aligned)
+    is_pure_demand = bool(is_demand and no_ct_change and no_yield_change)
+    return {
+        "is_demand": is_demand,
+        "is_pure_demand": is_pure_demand,
+        "demand_material": demand_material,
+        "demand_alignment_match": aligned,
+        "demand_alignment_gap_soic": gap_soic,
+        "demand_alignment_gap_interposer": gap_interposer,
+        "no_ct_change": no_ct_change,
+        "no_yield_change": no_yield_change,
+    }
+
+
+def detect_ct_driver(ct_info: dict[str, Any]) -> dict[str, Any]:
+    """CT driver is true only when CT snapshot fields changed."""
+
+    return {"is_ct": bool(ct_info.get("ct_changed", False))}
+
+
+def detect_yield_driver(yield_info: dict[str, Any]) -> dict[str, Any]:
+    """Yield driver is true when material weekly yield events are detected."""
+
+    return {"is_yield": bool(yield_info.get("yield_changed", False))}
+
+
+def classify_driver_family(
+    demand_rule: dict[str, Any],
+    yield_rule: dict[str, Any],
+    ct_rule: dict[str, Any],
+) -> dict[str, Any]:
+    """Classify final family as Demand/Yield/CycleTime/Mixed."""
+
+    detected: list[str] = []
+    if bool(demand_rule.get("is_demand", False)):
+        detected.append("Demand")
+    if bool(yield_rule.get("is_yield", False)):
+        detected.append("Yield")
+    if bool(ct_rule.get("is_ct", False)):
+        detected.append("CycleTime")
+
+    if not detected:
+        # Fallback keeps behavior deterministic when case is flagged but drivers are weak.
+        final = "Demand"
+    elif len(detected) == 1:
+        if detected[0] == "Demand" and not bool(demand_rule.get("is_pure_demand", False)):
+            final = "Mixed"
+        else:
+            final = detected[0]
+    else:
+        final = "Mixed"
+
+    return {
+        "detected_families": detected,
+        "final_driver_family": final,
+    }
+
+
+def _family_contribution_magnitudes(contribution: dict[str, Any]) -> dict[str, float]:
+    return {
+        "Demand": abs(float(contribution.get("demand_contribution_soic_qty", 0.0)))
+        + abs(float(contribution.get("demand_contribution_interposer_qty", 0.0))),
+        "Yield": abs(float(contribution.get("yield_contribution_soic_qty", 0.0)))
+        + abs(float(contribution.get("yield_contribution_interposer_qty", 0.0))),
+        "CycleTime": abs(float(contribution.get("ct_shift_soic_qty", 0.0)))
+        + abs(float(contribution.get("ct_shift_interposer_qty", 0.0))),
+    }
+
+
+def assign_primary_secondary_by_contribution(
+    classification: dict[str, Any],
+    contribution: dict[str, Any],
+    stage_hints: dict[str, str | None],
+    config: RCAConfig,
+) -> dict[str, Any]:
+    """Assign primary/secondary families and stages by contribution magnitude."""
+
+    detected = classification.get("detected_families", [])
+    final = str(classification.get("final_driver_family", "Demand"))
+    magnitudes = _family_contribution_magnitudes(contribution)
+
+    if final != "Mixed":
+        family = final
+        stage = stage_hints.get(family)
+        if stage is None:
+            stage = "demand" if family == "Demand" else "unknown"
+        return {
+            "primary_driver_family": family,
+            "primary_driver_stage": stage,
+            "secondary_driver_family": None,
+            "secondary_driver_stage": None,
+            "contribution_rank": [family],
+            "confidence": "High",
+            "family_contribution_magnitude": magnitudes,
+        }
+
+    # Mixed case: rank only detected families by contribution magnitude.
+    active = [(fam, magnitudes.get(fam, 0.0)) for fam in detected]
+    active.sort(key=lambda kv: kv[1], reverse=True)
+
+    if not active:
+        # Defensive fallback for unexpected input.
+        return {
+            "primary_driver_family": "Demand",
+            "primary_driver_stage": "demand",
+            "secondary_driver_family": None,
+            "secondary_driver_stage": None,
+            "contribution_rank": ["Demand"],
+            "confidence": "Low",
+            "family_contribution_magnitude": magnitudes,
+        }
+
+    tol = float(config.mixed_tie_tolerance)
+    if len(active) > 1 and abs(active[0][1] - active[1][1]) <= tol:
+        precedence = {fam: i for i, fam in enumerate(config.tie_break_precedence)}
+        active.sort(key=lambda kv: (-(kv[1]), precedence.get(kv[0], 99)))
+
+    primary_family = active[0][0]
+    secondary_family = active[1][0] if len(active) > 1 else None
+
+    primary_stage = stage_hints.get(primary_family)
+    secondary_stage = stage_hints.get(secondary_family) if secondary_family else None
+
+    if primary_stage is None:
+        primary_stage = "demand" if primary_family == "Demand" else "unknown"
+    if secondary_family and secondary_stage is None:
+        secondary_stage = "demand" if secondary_family == "Demand" else "unknown"
+
+    gap = active[0][1] - (active[1][1] if len(active) > 1 else 0.0)
+    if gap > tol:
+        confidence = "Medium"
+    else:
+        confidence = "Low"
+
+    return {
+        "primary_driver_family": primary_family,
+        "primary_driver_stage": primary_stage,
+        "secondary_driver_family": secondary_family,
+        "secondary_driver_stage": secondary_stage,
+        "contribution_rank": [fam for fam, _ in active],
+        "confidence": confidence,
+        "family_contribution_magnitude": magnitudes,
+    }

@@ -1,0 +1,292 @@
+"""Unit tests for rule-based Phase 2 RCA engine."""
+
+from __future__ import annotations
+
+import unittest
+
+import pandas as pd
+
+from src.rca_config import RCAConfig
+from src.rca_engine import run_rca_for_all_flagged_cases
+
+
+class TestRCAEngine(unittest.TestCase):
+    def _row(
+        self,
+        report_name: str,
+        psf: str,
+        quarter_code: int,
+        week_code: int,
+        product_demand: float,
+        soic_wafer_qty: float,
+        interposer_qty: float,
+        soic_out_month: int,
+        cowos_out_month: int,
+        *,
+        yield_board: float = 0.98,
+        yield_tmp: float = 0.97,
+        yield_ast: float = 0.96,
+        yield_os: float = 0.95,
+        yield_cow: float = 0.94,
+        yield_interposer_bump: float = 0.93,
+        yield_soic_aggregated: float = 0.92,
+        yield_ubi: float = 0.99,
+        yield_ft: float = 0.99,
+        yield_slt: float = 0.99,
+        yield_fuse_pack: float = 0.99,
+        ct_board_weeks: float = 1.0,
+        ct_tmp_weeks: float = 1.0,
+        ct_cowos_weeks: float = 1.0,
+        ct_cps_ubump_weeks: float = 1.0,
+    ) -> dict[str, object]:
+        soic_egu = product_demand / soic_wafer_qty if soic_wafer_qty else float("nan")
+        cowos_egu = product_demand / interposer_qty if interposer_qty else float("nan")
+        return {
+            "report_name": report_name,
+            "source_file": f"{report_name}.xlsx",
+            "load_timestamp": "2026-03-19 00:00:00",
+            "quarter_code": quarter_code,
+            "month_code": soic_out_month,
+            "week_code": week_code,
+            "week_seq": 1,
+            "demand_date": "2026-04-01",
+            "scenario": "Base",
+            "psf": psf,
+            "product_name": psf,
+            "product_demand": product_demand,
+            "soic_wafer_qty": soic_wafer_qty,
+            "soic_out_month": soic_out_month,
+            "interposer_qty": interposer_qty,
+            "cowos_out_month": cowos_out_month,
+            "yield_interposer_bump": yield_interposer_bump,
+            "yield_board": yield_board,
+            "yield_tmp": yield_tmp,
+            "yield_ast": yield_ast,
+            "yield_os": yield_os,
+            "yield_cow": yield_cow,
+            "yield_soic_aggregated": yield_soic_aggregated,
+            "yield_ubi": yield_ubi,
+            "yield_ft": yield_ft,
+            "yield_slt": yield_slt,
+            "yield_fuse_pack": yield_fuse_pack,
+            "ct_board_weeks": ct_board_weeks,
+            "ct_tmp_weeks": ct_tmp_weeks,
+            "ct_cowos_weeks": ct_cowos_weeks,
+            "ct_cps_ubump_weeks": ct_cps_ubump_weeks,
+            "soic_egu": soic_egu,
+            "cowos_egu": cowos_egu,
+            "asic_required_qty": product_demand * 1.02,
+            "tmp_required_qty": product_demand * 1.03,
+            "cowos_required_qty": product_demand * 1.04,
+            "soic_required_qty": product_demand * 1.05,
+            "slice_per_wafer": 1.0,
+            "soic_ndpw": 1.0,
+            "interposer_ndpw": 1.0,
+        }
+
+    def _comparison(self, psf: str, quarter_code: int, old_demand: float, new_demand: float) -> pd.DataFrame:
+        delta_abs = new_demand - old_demand
+        delta_pct = (delta_abs / old_demand) if old_demand != 0 else 0.0
+        return pd.DataFrame(
+            {
+                "psf": [psf],
+                "quarter_code": [quarter_code],
+                "old_demand": [old_demand],
+                "new_demand": [new_demand],
+                "delta_abs": [delta_abs],
+                "delta_pct": [delta_pct],
+                "change_type": ["increase" if delta_abs >= 0 else "decrease"],
+                "flag_gt_5pct": [True],
+            }
+        )
+
+    def test_output_has_rule_based_columns_and_no_score_columns(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row("old_report", "P1", 202603, 20260301, 100.0, 10.0, 5.0, 202607, 202607),
+                self._row("new_report", "P1", 202603, 20260301, 132.29, 13.253, 6.627, 202607, 202607),
+            ]
+        )
+        comparison_df = self._comparison("P1", 202603, 100.0, 132.29)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+        )
+
+        self.assertEqual(len(out), 1)
+        self.assertIn("final_driver_family", out.columns)
+        self.assertIn("demand_contribution_soic_qty", out.columns)
+        self.assertIn("yield_contribution_soic_qty", out.columns)
+        self.assertIn("ct_shift_soic_qty", out.columns)
+        self.assertIn("changed_yield_weeks", out.columns)
+        self.assertNotIn("demand_score", out.columns)
+        self.assertNotIn("yield_score", out.columns)
+        self.assertNotIn("ct_score", out.columns)
+
+    def test_no_false_ct_driver_when_ct_fields_unchanged(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row("old_report", "P2", 202603, 20260301, 100.0, 10.0, 5.0, 202607, 202607),
+                self._row("new_report", "P2", 202603, 20260301, 100.0, 10.0, 5.0, 202608, 202608),
+            ]
+        )
+        comparison_df = self._comparison("P2", 202603, 100.0, 100.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+        )
+
+        row = out.iloc[0]
+        self.assertFalse(bool(row["ct_rule_triggered"]))
+        self.assertFalse(bool(row["timing_shift_detected"]))
+        self.assertNotEqual(str(row["final_driver_family"]), "CycleTime")
+
+    def test_yield_tmp_decomposition_detected(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row(
+                    "old_report",
+                    "P3",
+                    202603,
+                    202615,
+                    100.0,
+                    10.0,
+                    5.0,
+                    202607,
+                    202607,
+                    yield_tmp=0.90,
+                    yield_ft=0.90,
+                ),
+                self._row(
+                    "new_report",
+                    "P3",
+                    202603,
+                    202615,
+                    110.0,
+                    12.0,
+                    5.8,
+                    202607,
+                    202607,
+                    yield_tmp=0.99,
+                    yield_ft=0.99,
+                ),
+            ]
+        )
+        comparison_df = self._comparison("P3", 202603, 100.0, 110.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+        )
+
+        row = out.iloc[0]
+        self.assertEqual(str(row["final_driver_family"]), "Yield")
+        self.assertEqual(str(row["primary_driver_stage"]), "TMP")
+        self.assertIn("yield_tmp", row["changed_yield_fields"])
+        self.assertIn("yield_ft", row["changed_yield_fields"])
+        self.assertIn(202615, row["changed_yield_weeks"])
+
+    def test_mixed_demand_yield_ranks_demand_primary_when_yield_minor(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row(
+                    "old_report",
+                    "P4",
+                    202603,
+                    20260301,
+                    100.0,
+                    10.0,
+                    5.0,
+                    202607,
+                    202607,
+                    yield_board=0.98,
+                ),
+                self._row(
+                    "new_report",
+                    "P4",
+                    202603,
+                    20260301,
+                    120.0,
+                    12.0,
+                    6.0,
+                    202607,
+                    202607,
+                    yield_board=0.97,
+                ),
+            ]
+        )
+        comparison_df = self._comparison("P4", 202603, 100.0, 120.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+        )
+
+        row = out.iloc[0]
+        self.assertEqual(str(row["final_driver_family"]), "Mixed")
+        self.assertEqual(str(row["primary_driver_family"]), "Demand")
+        self.assertEqual(str(row["secondary_driver_family"]), "Yield")
+
+    def test_mixed_ct_demand_detected_and_ranked(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row(
+                    "old_report",
+                    "P5",
+                    202602,
+                    20260215,
+                    100.0,
+                    10.0,
+                    5.0,
+                    202604,
+                    202604,
+                    ct_board_weeks=1.0,
+                ),
+                self._row(
+                    "new_report",
+                    "P5",
+                    202602,
+                    20260215,
+                    120.0,
+                    12.0,
+                    6.0,
+                    202605,
+                    202605,
+                    ct_board_weeks=2.0,
+                ),
+            ]
+        )
+        comparison_df = self._comparison("P5", 202602, 100.0, 120.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+        )
+
+        row = out.iloc[0]
+        self.assertEqual(str(row["final_driver_family"]), "Mixed")
+        self.assertTrue(bool(row["ct_rule_triggered"]))
+        self.assertTrue(bool(row["timing_shift_detected"]))
+        self.assertIn(str(row["primary_driver_family"]), {"CycleTime", "Demand"})
+        self.assertIn(str(row["secondary_driver_family"]), {"CycleTime", "Demand"})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,208 @@
+"""Unit tests for Phase 1 pipeline behavior."""
+
+from __future__ import annotations
+
+import unittest
+
+import pandas as pd
+
+from src.compare import compare_quarterly_demand
+from src.config import REQUIRED_PHASE1_COLUMNS
+from src.pipeline import run_phase1_pipeline
+from src.schema import SchemaValidationError
+from src.summaries import (
+    build_cowos_monthly_summary,
+    build_quarterly_demand_summary,
+    build_quarterly_pivot_display,
+    build_soic_monthly_summary,
+)
+from src.transforms import standardize_report, validate_required_columns
+
+
+class TestPhase1Pipeline(unittest.TestCase):
+    def test_quarterly_summary_rounds_to_nearest_no_decimal(self) -> None:
+        detail = pd.DataFrame(
+            {
+                "report_name": ["r1", "r1"],
+                "psf": ["M1", "M1"],
+                "quarter_code": [202601, 202601],
+                "product_demand": [77.58, 0.31],
+            }
+        )
+
+        grouped, pivot = build_quarterly_demand_summary(detail)
+
+        self.assertEqual(int(grouped.loc[0, "product_demand"]), 78)
+        self.assertEqual(int(pivot.loc[0, 202601]), 78)
+
+    def test_comparison_rounds_to_nearest_no_decimal(self) -> None:
+        old = pd.DataFrame(
+            {
+                "psf": ["M1"],
+                "quarter_code": [202601],
+                "product_demand": [100.4],
+            }
+        )
+        new = pd.DataFrame(
+            {
+                "psf": ["M1"],
+                "quarter_code": [202601],
+                "product_demand": [106.6],
+            }
+        )
+
+        out = compare_quarterly_demand(old, new, threshold=0.05)
+        row = out.iloc[0]
+
+        self.assertEqual(int(row["old_demand"]), 100)
+        self.assertEqual(int(row["new_demand"]), 107)
+        self.assertEqual(int(row["delta_abs"]), 7)
+        self.assertEqual(row["change_type"], "increase")
+        self.assertTrue(bool(row["flag_gt_5pct"]))
+
+    def test_qty_summaries_round_to_nearest_no_decimal(self) -> None:
+        detail = pd.DataFrame(
+            {
+                "report_name": ["r1", "r1"],
+                "psf": ["M1", "M1"],
+                "soic_out_month": [202602, 202602],
+                "soic_wafer_qty": [10.2, 0.3],
+                "cowos_out_month": [202603, 202603],
+                "interposer_qty": [5.6, 3.1],
+            }
+        )
+
+        soic_grouped, soic_pivot = build_soic_monthly_summary(detail)
+        cowos_grouped, cowos_pivot = build_cowos_monthly_summary(detail)
+
+        self.assertEqual(int(soic_grouped.loc[0, "soic_wafer_qty"]), 11)
+        self.assertEqual(int(soic_pivot.loc[0, 202602]), 11)
+        self.assertEqual(int(cowos_grouped.loc[0, "interposer_qty"]), 9)
+        self.assertEqual(int(cowos_pivot.loc[0, 202603]), 9)
+
+    def test_run_phase1_pipeline_end_to_end(self) -> None:
+        old_raw = pd.DataFrame(
+            {
+                "Qtr": [202601, 202601],
+                "Mnth": [202601, 202602],
+                "WK": [20260101, 20260202],
+                "Date": ["2026-01-07", "2026-02-10"],
+                "PSF": ["M1", "M2"],
+                "GPU Demand": [100, 200],
+                "SOIC Wafer": [10, 20],
+                "SOIC Out Month": [202602, 202603],
+                "Interposer Qty": [50, 100],
+                "CoWoS Out Month": [202603, 202603],
+            }
+        )
+        new_raw = pd.DataFrame(
+            {
+                "Qtr": [202601, 202601],
+                "Mnth": [202601, 202602],
+                "WK": [20260101, 20260202],
+                "Date": ["2026-01-07", "2026-02-10"],
+                "PSF": ["M1", "M2"],
+                "GPU Demand": [106, 0],
+                "SOIC Wafer": [11, 0],
+                "SOIC Out Month": [202602, 202603],
+                "Interposer Qty": [53, 0],
+                "CoWoS Out Month": [202603, 202603],
+            }
+        )
+
+        out = run_phase1_pipeline(
+            old_raw_df=old_raw,
+            new_raw_df=new_raw,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            threshold=0.05,
+        )
+
+        self.assertEqual(len(out.ingestion_summaries), 2)
+        self.assertIn("2H'25", out.quarterly_pivot_display.columns)
+        self.assertIn("CY26", out.quarterly_pivot_display.columns)
+        self.assertIn("flag_gt_5pct", out.comparison.columns)
+        self.assertGreater(len(out.canonical_detail), 0)
+
+    def test_missing_required_columns_fail_fast(self) -> None:
+        df = pd.DataFrame({"quarter_code": [202601]})
+        with self.assertRaises(SchemaValidationError):
+            validate_required_columns(df, REQUIRED_PHASE1_COLUMNS)
+
+    def test_header_normalization_and_rename_variants(self) -> None:
+        raw = pd.DataFrame(
+            {
+                " Qtr ": [202601],
+                "Mnth": [202601],
+                "WK": [20260101],
+                "Date": ["2026-01-07"],
+                "PSF": ["M1"],
+                "GPU Demand": [100],
+                "SOIC Wafer": [10],
+                "SoIC out Month": [202602],
+                "Interposer Qty": [50],
+                "CoWoS Out Month": [202603],
+            }
+        )
+
+        std = standardize_report(raw, report_name="r1", source_file="r1.xlsx")
+        self.assertIn("quarter_code", std.columns)
+        self.assertEqual(int(std.loc[0, "quarter_code"]), 202601)
+        self.assertEqual(int(std.loc[0, "soic_out_month"]), 202602)
+
+    def test_quarterly_display_adds_derived_columns(self) -> None:
+        detail = pd.DataFrame(
+            {
+                "report_name": ["r1", "r1", "r1"],
+                "psf": ["M1", "M1", "M1"],
+                "quarter_code": [202503, 202504, 202601],
+                "product_demand": [10, 20, 30],
+            }
+        )
+
+        grouped, _ = build_quarterly_demand_summary(detail)
+        display = build_quarterly_pivot_display(grouped)
+
+        self.assertIn("2H'25", display.columns)
+        self.assertIn("CY26", display.columns)
+        self.assertEqual(float(display.loc[0, "2H'25"]), 30.0)
+        self.assertEqual(float(display.loc[0, "CY26"]), 30.0)
+
+    def test_compare_handles_zero_baselines(self) -> None:
+        old = pd.DataFrame(
+            {
+                "psf": ["M1", "M2", "M4"],
+                "quarter_code": [202601, 202601, 202601],
+                "product_demand": [100, 200, 0],
+            }
+        )
+        new = pd.DataFrame(
+            {
+                "psf": ["M1", "M2", "M3", "M4"],
+                "quarter_code": [202601, 202601, 202601, 202601],
+                "product_demand": [106, 0, 50, 0],
+            }
+        )
+
+        out = compare_quarterly_demand(old, new, threshold=0.05)
+
+        m1 = out[out["psf"] == "M1"].iloc[0]
+        m2 = out[out["psf"] == "M2"].iloc[0]
+        m3 = out[out["psf"] == "M3"].iloc[0]
+        m4 = out[out["psf"] == "M4"].iloc[0]
+
+        self.assertEqual(m1["change_type"], "increase")
+        self.assertTrue(bool(m1["flag_gt_5pct"]))
+
+        self.assertEqual(m2["change_type"], "dropped")
+        self.assertTrue(bool(m2["flag_gt_5pct"]))
+
+        self.assertEqual(m3["change_type"], "new")
+        self.assertTrue(bool(m3["flag_gt_5pct"]))
+
+        self.assertEqual(m4["change_type"], "no_change")
+        self.assertFalse(bool(m4["flag_gt_5pct"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
