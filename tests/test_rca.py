@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 import pandas as pd
@@ -22,6 +23,10 @@ class TestRCAEngine(unittest.TestCase):
         interposer_qty: float,
         soic_out_month: int,
         cowos_out_month: int,
+        soic_out_week: str | None = None,
+        cowos_out_week: str | None = None,
+        soic_out_date: str | None = None,
+        cowos_out_date: str | None = None,
         *,
         yield_board: float = 0.98,
         yield_tmp: float = 0.97,
@@ -41,6 +46,17 @@ class TestRCAEngine(unittest.TestCase):
     ) -> dict[str, object]:
         soic_egu = product_demand / soic_wafer_qty if soic_wafer_qty else float("nan")
         cowos_egu = product_demand / interposer_qty if interposer_qty else float("nan")
+
+        def _default_mid_month(month_code: int) -> str:
+            year = int(month_code) // 100
+            month = int(month_code) % 100
+            return f"{year:04d}-{month:02d}-15"
+
+        soic_out_date_value = soic_out_date or _default_mid_month(soic_out_month)
+        cowos_out_date_value = cowos_out_date or _default_mid_month(cowos_out_month)
+        soic_out_week_value = soic_out_week or soic_out_date_value
+        cowos_out_week_value = cowos_out_week or cowos_out_date_value
+
         return {
             "report_name": report_name,
             "source_file": f"{report_name}.xlsx",
@@ -56,8 +72,12 @@ class TestRCAEngine(unittest.TestCase):
             "product_demand": product_demand,
             "soic_wafer_qty": soic_wafer_qty,
             "soic_out_month": soic_out_month,
+            "soic_out_week": soic_out_week_value,
+            "soic_out_date": soic_out_date_value,
             "interposer_qty": interposer_qty,
             "cowos_out_month": cowos_out_month,
+            "cowos_out_week": cowos_out_week_value,
+            "cowos_out_date": cowos_out_date_value,
             "yield_interposer_bump": yield_interposer_bump,
             "yield_board": yield_board,
             "yield_tmp": yield_tmp,
@@ -123,10 +143,29 @@ class TestRCAEngine(unittest.TestCase):
         self.assertIn("yield_contribution_soic_qty", out.columns)
         self.assertIn("ct_shift_soic_qty", out.columns)
         self.assertIn("changed_yield_weeks", out.columns)
+        self.assertIn("ct_changed_stages", out.columns)
+        self.assertIn("ct_stage_delta_weeks_json", out.columns)
+        self.assertIn("ct_impacts_soic", out.columns)
+        self.assertIn("ct_impacts_interposer", out.columns)
+        self.assertIn("ct_shift_weeks_soic", out.columns)
+        self.assertIn("ct_shift_weeks_interposer", out.columns)
+        self.assertIn("ct_stage_snapshot_json", out.columns)
+        self.assertIn("ct_sim_rows_sample_json", out.columns)
+        self.assertIn("ct_soic_month_table_json", out.columns)
+        self.assertIn("ct_cowos_month_table_json", out.columns)
+        self.assertIn("ct_soic_quarter_table_json", out.columns)
+        self.assertIn("ct_cowos_quarter_table_json", out.columns)
+        self.assertIn("ct_formula_trace_json", out.columns)
         self.assertIn("soic_shift_from_month", out.columns)
         self.assertIn("soic_shift_to_month", out.columns)
         self.assertIn("cowos_shift_from_month", out.columns)
         self.assertIn("cowos_shift_to_month", out.columns)
+        self.assertIn("demand_soic_output_month_impact_map", out.columns)
+        self.assertIn("demand_cowos_output_month_impact_map", out.columns)
+        self.assertIn("demand_soic_output_quarter_impact_map", out.columns)
+        self.assertIn("demand_cowos_output_quarter_impact_map", out.columns)
+        self.assertIn("soic_top_impact_output_quarter", out.columns)
+        self.assertIn("cowos_top_impact_output_quarter", out.columns)
         self.assertNotIn("demand_score", out.columns)
         self.assertNotIn("yield_score", out.columns)
         self.assertNotIn("ct_score", out.columns)
@@ -158,6 +197,20 @@ class TestRCAEngine(unittest.TestCase):
         self.assertEqual(float(row["yield_contribution_interposer_qty"]), 0.0)
         self.assertEqual(float(row["ct_shift_soic_qty"]), 0.0)
         self.assertEqual(float(row["ct_shift_interposer_qty"]), 0.0)
+        soic_month_map = json.loads(str(row["demand_soic_output_month_impact_map"]))
+        cowos_month_map = json.loads(str(row["demand_cowos_output_month_impact_map"]))
+        soic_quarter_map = json.loads(str(row["demand_soic_output_quarter_impact_map"]))
+        cowos_quarter_map = json.loads(str(row["demand_cowos_output_quarter_impact_map"]))
+        self.assertAlmostEqual(float(soic_month_map["202601"]), -153.0)
+        self.assertAlmostEqual(float(cowos_month_map["202604"]), -481.0)
+        self.assertAlmostEqual(float(soic_quarter_map["202601"]), -153.0)
+        self.assertAlmostEqual(float(cowos_quarter_map["202602"]), -481.0)
+        self.assertEqual(int(row["soic_top_impact_output_quarter"]), 202601)
+        self.assertEqual(int(row["cowos_top_impact_output_quarter"]), 202602)
+        self.assertTrue(all(isinstance(v, int) for v in soic_month_map.values()))
+        self.assertTrue(all(isinstance(v, int) for v in cowos_month_map.values()))
+        self.assertTrue(all(isinstance(v, int) for v in soic_quarter_map.values()))
+        self.assertTrue(all(isinstance(v, int) for v in cowos_quarter_map.values()))
 
     def test_no_false_ct_driver_when_ct_fields_unchanged(self) -> None:
         detail_df = pd.DataFrame(
@@ -286,6 +339,10 @@ class TestRCAEngine(unittest.TestCase):
                     5.0,
                     202604,
                     202604,
+                    soic_out_week="2026-04-27",
+                    soic_out_date="2026-04-27",
+                    cowos_out_week="2026-04-27",
+                    cowos_out_date="2026-04-27",
                     ct_board_weeks=1.0,
                 ),
                 self._row(
@@ -298,6 +355,10 @@ class TestRCAEngine(unittest.TestCase):
                     6.0,
                     202605,
                     202605,
+                    soic_out_week="2026-05-31",
+                    soic_out_date="2026-05-31",
+                    cowos_out_week="2026-05-31",
+                    cowos_out_date="2026-05-31",
                     ct_board_weeks=2.0,
                 ),
             ]
@@ -318,6 +379,68 @@ class TestRCAEngine(unittest.TestCase):
         self.assertTrue(bool(row["timing_shift_detected"]))
         self.assertIn(str(row["primary_driver_family"]), {"CycleTime", "Demand"})
         self.assertIn(str(row["secondary_driver_family"]), {"CycleTime", "Demand"})
+
+    def test_cps_ubump_ct_change_impacts_soic_only(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row(
+                    "old_report",
+                    "P6",
+                    202602,
+                    20260215,
+                    100.0,
+                    10.0,
+                    5.0,
+                    202604,
+                    202604,
+                    soic_out_week="2026-04-27",
+                    soic_out_date="2026-04-27",
+                    cowos_out_week="2026-04-27",
+                    cowos_out_date="2026-04-27",
+                    ct_cps_ubump_weeks=2.0,
+                ),
+                self._row(
+                    "new_report",
+                    "P6",
+                    202602,
+                    20260215,
+                    120.0,
+                    12.0,
+                    6.0,
+                    202605,
+                    202604,
+                    soic_out_week="2026-05-31",
+                    soic_out_date="2026-05-31",
+                    cowos_out_week="2026-04-27",
+                    cowos_out_date="2026-04-27",
+                    ct_cps_ubump_weeks=3.0,
+                ),
+            ]
+        )
+        comparison_df = self._comparison("P6", 202602, 100.0, 120.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+        )
+
+        row = out.iloc[0]
+        self.assertTrue(bool(row["ct_rule_triggered"]))
+        self.assertIn("CPS_Ubump", list(row["ct_changed_stages"]))
+        self.assertTrue(bool(row["ct_impacts_soic"]))
+        self.assertFalse(bool(row["ct_impacts_interposer"]))
+        self.assertGreater(float(row["ct_shift_soic_qty"]), 0.0)
+        self.assertEqual(float(row["ct_shift_interposer_qty"]), 0.0)
+        soic_month_table = json.loads(str(row["ct_soic_month_table_json"]))
+        cowos_month_table = json.loads(str(row["ct_cowos_month_table_json"]))
+        formula_trace = json.loads(str(row["ct_formula_trace_json"]))
+        self.assertTrue(isinstance(soic_month_table, list))
+        self.assertTrue(isinstance(cowos_month_table, list))
+        self.assertTrue(isinstance(formula_trace, list))
+        self.assertTrue(any("ct_driven_qty(month)" in str(x) for x in formula_trace))
 
 
 if __name__ == "__main__":

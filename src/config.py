@@ -97,6 +97,10 @@ RCA_RETAIN_COLUMNS: list[str] = [
     "slice_per_wafer",
     "soic_ndpw",
     "interposer_ndpw",
+    "soic_out_date",
+    "cowos_out_date",
+    "soic_out_week",
+    "cowos_out_week",
 ]
 
 DETAIL_BASE_COLUMNS: list[str] = [
@@ -125,8 +129,6 @@ INTEGER_CODE_COLUMNS: list[str] = [
     "week_seq",
     "soic_out_month",
     "cowos_out_month",
-    "cowos_out_week",
-    "soic_out_week",
     "soic_hout_week",
     "soic_hout_month",
     "ivr_out_week",

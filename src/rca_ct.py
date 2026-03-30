@@ -17,6 +17,15 @@ CT_STAGE_FIELD_MAP: dict[str, str] = {
     "CPS_Ubump": "ct_cps_ubump_weeks",
 }
 
+# Stage-to-output impact mapping used for CT contribution attribution.
+# CPS_Ubump is downstream of Interposer output, so it affects SOIC only.
+CT_STAGE_OUTPUT_IMPACT: dict[str, dict[str, bool]] = {
+    "Board": {"soic": True, "interposer": True},
+    "TMP": {"soic": True, "interposer": True},
+    "CoWoS": {"soic": True, "interposer": True},
+    "CPS_Ubump": {"soic": True, "interposer": False},
+}
+
 
 def month_to_quarter(month_code: int | None) -> int | None:
     """Convert YYYYMM to YYYYQQ quarter code."""
@@ -32,54 +41,103 @@ def month_to_quarter(month_code: int | None) -> int | None:
     return year * 100 + quarter
 
 
-def compare_ct_fields(
-    old_metrics: dict[str, float],
-    new_metrics: dict[str, float],
-    config: RCAConfig,
-) -> dict[str, Any]:
-    """Compare CT fields at product snapshot level and emit CT events."""
+def _safe_numeric_series(df: pd.DataFrame, col: str) -> pd.Series:
+    if col not in df.columns:
+        return pd.Series(float("nan"), index=df.index, dtype="float64")
+    return pd.to_numeric(df[col], errors="coerce")
 
-    events: list[dict[str, Any]] = []
-    changed_fields: list[str] = []
-    changed_stages: list[str] = []
-    top_stage: str | None = None
-    top_delta = 0.0
 
-    for stage, field in CT_STAGE_FIELD_MAP.items():
-        old_value = old_metrics.get(field, float("nan"))
-        new_value = new_metrics.get(field, float("nan"))
-        delta = safe_abs_delta(old_value, new_value)
+def _safe_datetime_series(df: pd.DataFrame, col: str) -> pd.Series:
+    if col not in df.columns:
+        return pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+    return pd.to_datetime(df[col], errors="coerce")
 
-        if is_nan(delta):
-            continue
 
-        if abs(float(delta)) >= config.ct_change_threshold_weeks:
-            changed_fields.append(field)
-            changed_stages.append(stage)
-            events.append(
-                {
-                    "driver_type": "ct",
-                    "stage": stage,
-                    "sub_stage": None,
-                    "field_name": field,
-                    "week_code": "snapshot",
-                    "old_value": old_value,
-                    "new_value": new_value,
-                    "delta_value": delta,
-                    "notes": "CT changed between report snapshots for this product.",
-                }
-            )
-            if abs(float(delta)) > top_delta:
-                top_delta = abs(float(delta))
-                top_stage = stage
+def _to_sunday(dt_value: pd.Timestamp) -> pd.Timestamp:
+    """Map any date to the week-ending Sunday."""
 
-    return {
-        "ct_changed": len(changed_fields) > 0,
-        "changed_ct_fields": changed_fields,
-        "changed_ct_stages": changed_stages,
-        "top_ct_stage": top_stage,
-        "events": events,
-    }
+    weekday = int(dt_value.weekday())  # Monday=0 ... Sunday=6
+    return dt_value + pd.to_timedelta(6 - weekday, unit="D")
+
+
+def _parse_week_value_to_sunday(value: Any) -> pd.Timestamp | None:
+    """Parse week/date-like value and normalize to week-ending Sunday date."""
+
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return pd.NaT
+
+    if isinstance(value, pd.Timestamp):
+        if pd.isna(value):
+            return pd.NaT
+        return _to_sunday(value)
+
+    if isinstance(value, (int, float)) and not pd.isna(value):
+        numeric_value = float(value)
+        # Excel serial date fallback.
+        if 30000 <= numeric_value <= 80000:
+            try:
+                dt_excel = pd.to_datetime(numeric_value, unit="D", origin="1899-12-30", errors="coerce")
+                if not pd.isna(dt_excel):
+                    return _to_sunday(pd.Timestamp(dt_excel))
+            except Exception:
+                pass
+
+    text = str(value).strip()
+    if not text:
+        return pd.NaT
+
+    # First pass: standard date parsing (handles Excel-readable date strings).
+    dt_direct = pd.to_datetime(text, errors="coerce")
+    if not pd.isna(dt_direct):
+        return _to_sunday(pd.Timestamp(dt_direct))
+
+    # Numeric patterns: YYYYMMDD / YYYYWW / YYYYWWD.
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if len(digits) == 8:
+        dt_ymd = pd.to_datetime(digits, format="%Y%m%d", errors="coerce")
+        if not pd.isna(dt_ymd):
+            return _to_sunday(pd.Timestamp(dt_ymd))
+
+    if len(digits) >= 6:
+        year = int(digits[:4])
+        week = int(digits[4:6])
+        weekday = 7
+        if len(digits) >= 7:
+            day_digit = int(digits[6])
+            if 1 <= day_digit <= 7:
+                weekday = day_digit
+        try:
+            dt_iso = pd.Timestamp.fromisocalendar(year, week, weekday)
+            return _to_sunday(dt_iso)
+        except Exception:
+            return pd.NaT
+
+    return pd.NaT
+
+
+def _week_series_to_sunday(series: pd.Series) -> pd.Series:
+    """Vectorized conversion of week-coded values to Sunday dates."""
+
+    return series.apply(_parse_week_value_to_sunday)
+
+
+def _agg_qty_by_period(df: pd.DataFrame, period_col: str, qty_col: str) -> pd.Series:
+    """Aggregate quantity by period with robust numeric coercion."""
+
+    if period_col not in df.columns or qty_col not in df.columns:
+        return pd.Series(dtype="float64")
+
+    work = df.loc[:, [period_col, qty_col]].copy()
+    work[period_col] = pd.to_numeric(work[period_col], errors="coerce")
+    work[qty_col] = pd.to_numeric(work[qty_col], errors="coerce")
+    work = work.dropna(subset=[period_col, qty_col])
+    if work.empty:
+        return pd.Series(dtype="float64")
+
+    grouped = work.groupby(period_col, dropna=False)[qty_col].sum(min_count=1)
+    grouped.index = pd.to_numeric(grouped.index, errors="coerce")
+    grouped = grouped[grouped.index.notna()].sort_index()
+    return grouped.astype("float64")
 
 
 def _period_delta(
@@ -90,31 +148,13 @@ def _period_delta(
 ) -> pd.Series:
     """Compute new-old delta by period for one quantity column."""
 
-    if period_col not in old_df.columns or period_col not in new_df.columns:
+    old_grp = _agg_qty_by_period(old_df, period_col, qty_col).rename("old")
+    new_grp = _agg_qty_by_period(new_df, period_col, qty_col).rename("new")
+    if old_grp.empty and new_grp.empty:
         return pd.Series(dtype="float64")
-    if qty_col not in old_df.columns or qty_col not in new_df.columns:
-        return pd.Series(dtype="float64")
-
-    old_work = old_df.loc[:, [period_col, qty_col]].copy()
-    new_work = new_df.loc[:, [period_col, qty_col]].copy()
-
-    old_work[period_col] = pd.to_numeric(old_work[period_col], errors="coerce")
-    new_work[period_col] = pd.to_numeric(new_work[period_col], errors="coerce")
-    old_work[qty_col] = pd.to_numeric(old_work[qty_col], errors="coerce")
-    new_work[qty_col] = pd.to_numeric(new_work[qty_col], errors="coerce")
-
-    old_work = old_work.dropna(subset=[period_col, qty_col])
-    new_work = new_work.dropna(subset=[period_col, qty_col])
-
-    old_grp = old_work.groupby(period_col, dropna=False)[qty_col].sum(min_count=1).rename("old")
-    new_grp = new_work.groupby(period_col, dropna=False)[qty_col].sum(min_count=1).rename("new")
 
     merged = pd.concat([old_grp, new_grp], axis=1).fillna(0.0)
     delta = merged["new"] - merged["old"]
-    delta.index = pd.to_numeric(delta.index, errors="coerce")
-    delta = delta[delta.index.notna()]
-    if delta.empty:
-        return pd.Series(dtype="float64")
     return delta.sort_index()
 
 
@@ -175,6 +215,309 @@ def _merge_window(case_data: dict[str, Any], key_prefix: str) -> pd.DataFrame:
     return pd.concat(parts, axis=0, ignore_index=True, sort=False)
 
 
+def _stream_impacts_from_ct_stages(changed_stages: set[str]) -> tuple[bool, bool]:
+    """Return (soic_impacted, interposer_impacted) by changed CT stages."""
+
+    soic_impacted = False
+    interposer_impacted = False
+    for stage in changed_stages:
+        impact = CT_STAGE_OUTPUT_IMPACT.get(stage)
+        if impact is None:
+            continue
+        soic_impacted = soic_impacted or bool(impact.get("soic", False))
+        interposer_impacted = interposer_impacted or bool(impact.get("interposer", False))
+    return soic_impacted, interposer_impacted
+
+
+def _shift_month_code_by_days(month_code: Any, days: float) -> int | None:
+    """Shift YYYYMM month code by day offset using mid-month anchor."""
+
+    month_num = pd.to_numeric(pd.Series([month_code]), errors="coerce").iloc[0]
+    if pd.isna(month_num):
+        return None
+    m = int(month_num)
+    year = m // 100
+    month = m % 100
+    if month < 1 or month > 12:
+        return None
+    base = pd.Timestamp(year=year, month=month, day=15)
+    shifted = base + pd.to_timedelta(float(days), unit="D")
+    return int(shifted.year * 100 + shifted.month)
+
+
+def _month_code_from_datetime(dt: pd.Series) -> pd.Series:
+    month = dt.dt.year * 100 + dt.dt.month
+    return month.astype("Int64")
+
+
+def _build_stage_snapshot(
+    case_data: dict[str, Any],
+    config: RCAConfig,
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """Build CT stage snapshot table and changed-stage delta map."""
+
+    old_metrics = case_data.get("old_metrics", {})
+    new_metrics = case_data.get("new_metrics", {})
+    rows: list[dict[str, Any]] = []
+    stage_delta_weeks: dict[str, float] = {}
+
+    for stage, field in CT_STAGE_FIELD_MAP.items():
+        old_value = old_metrics.get(field, float("nan"))
+        new_value = new_metrics.get(field, float("nan"))
+        delta = safe_abs_delta(old_value, new_value)
+        changed = (not is_nan(delta)) and (abs(float(delta)) >= config.ct_change_threshold_weeks)
+        impacts = CT_STAGE_OUTPUT_IMPACT.get(stage, {"soic": False, "interposer": False})
+
+        if changed:
+            stage_delta_weeks[stage] = float(delta)
+
+        rows.append(
+            {
+                "stage": stage,
+                "field_name": field,
+                "old_ct_weeks": old_value,
+                "new_ct_weeks": new_value,
+                "delta_weeks": delta,
+                "impacts_soic": bool(impacts.get("soic", False)),
+                "impacts_interposer": bool(impacts.get("interposer", False)),
+                "changed_flag": bool(changed),
+            }
+        )
+
+    return rows, stage_delta_weeks
+
+
+def _build_simulated_new_window(
+    new_window: pd.DataFrame,
+    *,
+    soic_impacted: bool,
+    interposer_impacted: bool,
+    shift_weeks_soic: float,
+    shift_weeks_interposer: float,
+) -> pd.DataFrame:
+    """Build new-report counterfactual rows under no-CT-change simulation."""
+
+    out = new_window.copy().reset_index(drop=True)
+    out["row_id"] = out.index + 1
+
+    soic_week_actual = _week_series_to_sunday(out["soic_out_week"]) if "soic_out_week" in out.columns else pd.Series(
+        pd.NaT, index=out.index, dtype="datetime64[ns]"
+    )
+    cowos_week_actual = _week_series_to_sunday(out["cowos_out_week"]) if "cowos_out_week" in out.columns else pd.Series(
+        pd.NaT, index=out.index, dtype="datetime64[ns]"
+    )
+
+    soic_date_actual = _safe_datetime_series(out, "soic_out_date")
+    cowos_date_actual = _safe_datetime_series(out, "cowos_out_date")
+    soic_out_actual = soic_week_actual.where(soic_week_actual.notna(), soic_date_actual)
+    cowos_out_actual = cowos_week_actual.where(cowos_week_actual.notna(), cowos_date_actual)
+    soic_out_actual = soic_out_actual.apply(lambda x: _to_sunday(pd.Timestamp(x)) if pd.notna(x) else pd.NaT)
+    cowos_out_actual = cowos_out_actual.apply(lambda x: _to_sunday(pd.Timestamp(x)) if pd.notna(x) else pd.NaT)
+
+    soic_month_actual = _safe_numeric_series(out, "soic_out_month")
+    cowos_month_actual = _safe_numeric_series(out, "cowos_out_month")
+
+    # Backward scheduling identity:
+    #   out_date = demand_date - total_ct_weeks*7
+    # To simulate "no CT change" from new snapshot to old CT baseline:
+    #   sim_no_ct_out_date = new_out_date + (new_ct - old_ct)*7
+    soic_days_shift = float(shift_weeks_soic) * 7.0 if soic_impacted else 0.0
+    cowos_days_shift = float(shift_weeks_interposer) * 7.0 if interposer_impacted else 0.0
+
+    if soic_impacted and abs(float(shift_weeks_soic)) > 0:
+        soic_date_sim = soic_out_actual + pd.to_timedelta(soic_days_shift, unit="D")
+    else:
+        soic_date_sim = soic_out_actual
+
+    if interposer_impacted and abs(float(shift_weeks_interposer)) > 0:
+        cowos_date_sim = cowos_out_actual + pd.to_timedelta(cowos_days_shift, unit="D")
+    else:
+        cowos_date_sim = cowos_out_actual
+
+    soic_date_sim = soic_date_sim.apply(lambda x: _to_sunday(pd.Timestamp(x)) if pd.notna(x) else pd.NaT)
+    cowos_date_sim = cowos_date_sim.apply(lambda x: _to_sunday(pd.Timestamp(x)) if pd.notna(x) else pd.NaT)
+
+    soic_month_sim = _month_code_from_datetime(soic_date_sim)
+    cowos_month_sim = _month_code_from_datetime(cowos_date_sim)
+
+    soic_fallback = soic_month_actual.apply(
+        lambda m: _shift_month_code_by_days(m, soic_days_shift)
+    ).astype("Int64")
+    cowos_fallback = cowos_month_actual.apply(
+        lambda m: _shift_month_code_by_days(m, cowos_days_shift)
+    ).astype("Int64")
+
+    soic_month_sim = soic_month_sim.where(soic_month_sim.notna(), soic_fallback)
+    cowos_month_sim = cowos_month_sim.where(cowos_month_sim.notna(), cowos_fallback)
+
+    out["actual_soic_out_week_sunday"] = soic_out_actual
+    out["actual_cowos_out_week_sunday"] = cowos_out_actual
+    out["sim_soic_out_week_sunday"] = soic_date_sim
+    out["sim_cowos_out_week_sunday"] = cowos_date_sim
+    out["sim_soic_out_date"] = soic_date_sim
+    out["sim_cowos_out_date"] = cowos_date_sim
+    out["sim_soic_out_month"] = soic_month_sim
+    out["sim_cowos_out_month"] = cowos_month_sim
+    return out
+
+
+def _build_month_table(
+    old_qty: pd.Series,
+    new_actual_qty: pd.Series,
+    new_sim_qty: pd.Series,
+) -> pd.DataFrame:
+    """Build month-level CT simulation table."""
+
+    merged = pd.concat(
+        [
+            old_qty.rename("old_qty"),
+            new_actual_qty.rename("new_actual_qty"),
+            new_sim_qty.rename("new_sim_no_ct_qty"),
+        ],
+        axis=1,
+    ).fillna(0.0)
+    if merged.empty:
+        return pd.DataFrame(
+            columns=[
+                "output_month",
+                "old_qty",
+                "new_actual_qty",
+                "new_sim_no_ct_qty",
+                "ct_driven_qty",
+                "non_ct_qty",
+            ]
+        )
+
+    merged.index = pd.to_numeric(merged.index, errors="coerce")
+    merged = merged[merged.index.notna()].sort_index()
+    merged["output_month"] = merged.index.astype(int)
+    merged["ct_driven_qty"] = merged["new_actual_qty"] - merged["new_sim_no_ct_qty"]
+    merged["non_ct_qty"] = merged["new_sim_no_ct_qty"] - merged["old_qty"]
+    return merged.loc[
+        :,
+        [
+            "output_month",
+            "old_qty",
+            "new_actual_qty",
+            "new_sim_no_ct_qty",
+            "ct_driven_qty",
+            "non_ct_qty",
+        ],
+    ].reset_index(drop=True)
+
+
+def _build_quarter_table(month_table: pd.DataFrame) -> pd.DataFrame:
+    """Roll up month simulation table into quarter table."""
+
+    if month_table.empty or "output_month" not in month_table.columns:
+        return pd.DataFrame(
+            columns=[
+                "output_quarter",
+                "old_qty",
+                "new_actual_qty",
+                "new_sim_no_ct_qty",
+                "ct_driven_qty",
+                "non_ct_qty",
+            ]
+        )
+
+    work = month_table.copy()
+    work["output_quarter"] = work["output_month"].apply(
+        lambda x: month_to_quarter(int(x)) if pd.notna(x) else None
+    )
+    work = work.dropna(subset=["output_quarter"])
+    if work.empty:
+        return pd.DataFrame(
+            columns=[
+                "output_quarter",
+                "old_qty",
+                "new_actual_qty",
+                "new_sim_no_ct_qty",
+                "ct_driven_qty",
+                "non_ct_qty",
+            ]
+        )
+
+    grouped = (
+        work.groupby("output_quarter", dropna=False)[
+            ["old_qty", "new_actual_qty", "new_sim_no_ct_qty", "ct_driven_qty", "non_ct_qty"]
+        ]
+        .sum(min_count=1)
+        .reset_index()
+    )
+    grouped["output_quarter"] = pd.to_numeric(grouped["output_quarter"], errors="coerce").astype("Int64")
+    grouped = grouped.sort_values("output_quarter", kind="stable").reset_index(drop=True)
+    return grouped
+
+
+def _df_to_records(df: pd.DataFrame, limit: int | None = None) -> list[dict[str, Any]]:
+    """Convert DataFrame to JSON-friendly records."""
+
+    if df.empty:
+        return []
+
+    work = df.copy()
+    if limit is not None:
+        work = work.head(int(limit))
+
+    for col in work.columns:
+        if pd.api.types.is_datetime64_any_dtype(work[col]):
+            work[col] = work[col].dt.strftime("%Y-%m-%d")
+
+    work = work.where(pd.notna(work), None)
+    return work.to_dict(orient="records")
+
+
+def compare_ct_fields(
+    old_metrics: dict[str, float],
+    new_metrics: dict[str, float],
+    config: RCAConfig,
+) -> dict[str, Any]:
+    """Compare CT fields at product snapshot level and emit CT events."""
+
+    events: list[dict[str, Any]] = []
+    changed_fields: list[str] = []
+    changed_stages: list[str] = []
+    top_stage: str | None = None
+    top_delta = 0.0
+
+    for stage, field in CT_STAGE_FIELD_MAP.items():
+        old_value = old_metrics.get(field, float("nan"))
+        new_value = new_metrics.get(field, float("nan"))
+        delta = safe_abs_delta(old_value, new_value)
+
+        if is_nan(delta):
+            continue
+
+        if abs(float(delta)) >= config.ct_change_threshold_weeks:
+            changed_fields.append(field)
+            changed_stages.append(stage)
+            events.append(
+                {
+                    "driver_type": "ct",
+                    "stage": stage,
+                    "sub_stage": None,
+                    "field_name": field,
+                    "week_code": "snapshot",
+                    "old_value": old_value,
+                    "new_value": new_value,
+                    "delta_value": delta,
+                    "notes": "CT changed between report snapshots for this product.",
+                }
+            )
+            if abs(float(delta)) > top_delta:
+                top_delta = abs(float(delta))
+                top_stage = stage
+
+    return {
+        "ct_changed": len(changed_fields) > 0,
+        "changed_ct_fields": changed_fields,
+        "changed_ct_stages": changed_stages,
+        "top_ct_stage": top_stage,
+        "events": events,
+    }
+
+
 def locate_shift_start_week(
     old_window_df: pd.DataFrame,
     new_window_df: pd.DataFrame,
@@ -220,21 +563,71 @@ def detect_ct_shift(
 ) -> dict[str, Any]:
     """Detect where quantity re-bucketing occurred for CT-driven changes."""
 
-    old_window = _merge_window(case_data, "old")
-    new_window = _merge_window(case_data, "new")
+    # CT simulation is case-scoped to flagged quarter rows.
+    old_window = case_data.get("old_current")
+    new_window = case_data.get("new_current")
+    if not isinstance(old_window, pd.DataFrame):
+        old_window = pd.DataFrame()
+    if not isinstance(new_window, pd.DataFrame):
+        new_window = pd.DataFrame()
 
-    soic_delta = _period_delta(old_window, new_window, "soic_out_month", "soic_wafer_qty")
-    cowos_delta = _period_delta(old_window, new_window, "cowos_out_month", "interposer_qty")
+    stage_snapshot, stage_delta_weeks = _build_stage_snapshot(case_data, config)
+    changed_stages = set(stage_delta_weeks.keys())
+    soic_impacted, interposer_impacted = _stream_impacts_from_ct_stages(changed_stages)
 
-    soic_shift = _detect_shift_from_delta(soic_delta, config.minor_contribution_threshold_qty)
-    cowos_shift = _detect_shift_from_delta(cowos_delta, config.minor_contribution_threshold_qty)
+    shift_weeks_soic = sum(
+        delta for stage, delta in stage_delta_weeks.items() if CT_STAGE_OUTPUT_IMPACT.get(stage, {}).get("soic")
+    )
+    shift_weeks_interposer = sum(
+        delta
+        for stage, delta in stage_delta_weeks.items()
+        if CT_STAGE_OUTPUT_IMPACT.get(stage, {}).get("interposer")
+    )
 
-    raw_month_shift_detected = bool(soic_shift["shift_detected"] or cowos_shift["shift_detected"])
+    simulated_new = _build_simulated_new_window(
+        new_window,
+        soic_impacted=soic_impacted,
+        interposer_impacted=interposer_impacted,
+        shift_weeks_soic=shift_weeks_soic,
+        shift_weeks_interposer=shift_weeks_interposer,
+    )
+
+    old_soic = _agg_qty_by_period(old_window, "soic_out_month", "soic_wafer_qty")
+    new_soic_actual = _agg_qty_by_period(new_window, "soic_out_month", "soic_wafer_qty")
+    new_soic_sim = _agg_qty_by_period(simulated_new, "sim_soic_out_month", "soic_wafer_qty")
+    soic_month_table = _build_month_table(old_soic, new_soic_actual, new_soic_sim)
+    soic_quarter_table = _build_quarter_table(soic_month_table)
+
+    old_cowos = _agg_qty_by_period(old_window, "cowos_out_month", "interposer_qty")
+    new_cowos_actual = _agg_qty_by_period(new_window, "cowos_out_month", "interposer_qty")
+    new_cowos_sim = _agg_qty_by_period(simulated_new, "sim_cowos_out_month", "interposer_qty")
+    cowos_month_table = _build_month_table(old_cowos, new_cowos_actual, new_cowos_sim)
+    cowos_quarter_table = _build_quarter_table(cowos_month_table)
+
+    soic_ct_delta = (
+        soic_month_table.set_index("output_month")["ct_driven_qty"]
+        if not soic_month_table.empty
+        else pd.Series(dtype="float64")
+    )
+    cowos_ct_delta = (
+        cowos_month_table.set_index("output_month")["ct_driven_qty"]
+        if not cowos_month_table.empty
+        else pd.Series(dtype="float64")
+    )
+
+    soic_shift = _detect_shift_from_delta(soic_ct_delta, config.minor_contribution_threshold_qty)
+    cowos_shift = _detect_shift_from_delta(cowos_ct_delta, config.minor_contribution_threshold_qty)
+
+    soic_shift_detected = bool(soic_impacted and soic_shift["shift_detected"])
+    cowos_shift_detected = bool(interposer_impacted and cowos_shift["shift_detected"])
+    raw_month_shift_detected = bool(soic_shift_detected or cowos_shift_detected)
 
     # CT timing shift is only considered valid root-cause evidence if CT changed.
     timing_shift_detected = bool(ct_compare["ct_changed"] and raw_month_shift_detected)
 
-    if soic_shift["shift_qty"] >= cowos_shift["shift_qty"]:
+    soic_candidate = float(soic_shift["shift_qty"]) if soic_shift_detected else 0.0
+    cowos_candidate = float(cowos_shift["shift_qty"]) if cowos_shift_detected else 0.0
+    if soic_candidate >= cowos_candidate:
         primary_shift = soic_shift
         primary_qty_col = "soic_wafer_qty"
     else:
@@ -242,16 +635,8 @@ def detect_ct_shift(
         primary_qty_col = "interposer_qty"
 
     direction = primary_shift["direction"] if timing_shift_detected else "none"
-    shift_from_quarter = (
-        month_to_quarter(primary_shift["from_period"])
-        if timing_shift_detected
-        else None
-    )
-    shift_to_quarter = (
-        month_to_quarter(primary_shift["to_period"])
-        if timing_shift_detected
-        else None
-    )
+    shift_from_quarter = month_to_quarter(primary_shift["from_period"]) if timing_shift_detected else None
+    shift_to_quarter = month_to_quarter(primary_shift["to_period"]) if timing_shift_detected else None
 
     shift_start_week = (
         locate_shift_start_week(old_window, new_window, primary_qty_col, direction, config)
@@ -259,13 +644,71 @@ def detect_ct_shift(
         else None
     )
 
+    formula_trace = [
+        "ct_sim_method=week_sunday_shift_counterfactual",
+        "out_date = demand_date - total_ct_weeks*7",
+        "sim_no_ct_date = new_actual_out_date + (sum(new_ct-old_ct for impacted stages) * 7 days)",
+        "sim_out_week_sunday = Sunday(sim_no_ct_date)",
+        "sim_out_month = YYYYMM(sim_out_week_sunday)",
+        "ct_driven_qty(month) = new_actual_qty(month) - new_sim_no_ct_qty(month)",
+        "non_ct_qty(month) = new_sim_no_ct_qty(month) - old_qty(month)",
+        f"shift_weeks_soic={shift_weeks_soic:.4f}; shift_weeks_interposer={shift_weeks_interposer:.4f}",
+    ]
+
+    if not soic_month_table.empty:
+        top_idx = soic_month_table["ct_driven_qty"].abs().idxmax()
+        top_row = soic_month_table.loc[top_idx]
+        formula_trace.append(
+            "SOIC example: "
+            f"{int(top_row['output_month'])}: "
+            f"{float(top_row['new_actual_qty']):.4f} - {float(top_row['new_sim_no_ct_qty']):.4f} "
+            f"= {float(top_row['ct_driven_qty']):.4f}"
+        )
+    if not cowos_month_table.empty:
+        top_idx = cowos_month_table["ct_driven_qty"].abs().idxmax()
+        top_row = cowos_month_table.loc[top_idx]
+        formula_trace.append(
+            "Interposer example: "
+            f"{int(top_row['output_month'])}: "
+            f"{float(top_row['new_actual_qty']):.4f} - {float(top_row['new_sim_no_ct_qty']):.4f} "
+            f"= {float(top_row['ct_driven_qty']):.4f}"
+        )
+
     notes = (
-        f"CT changed={ct_compare['ct_changed']}; "
+        f"CT changed={ct_compare['ct_changed']}; changed stages={sorted(changed_stages)}; "
+        f"SOIC impacted={soic_impacted}; Interposer impacted={interposer_impacted}; "
+        f"SOIC simulated shift weeks={shift_weeks_soic:.4f}; "
+        f"Interposer simulated shift weeks={shift_weeks_interposer:.4f}; "
         f"SOIC month shift={soic_shift['direction']} {soic_shift['from_period']}->{soic_shift['to_period']} "
-        f"(qty={soic_shift['shift_qty']:.2f}); "
+        f"(qty={soic_shift['shift_qty']:.4f}); "
         f"COWOS month shift={cowos_shift['direction']} {cowos_shift['from_period']}->{cowos_shift['to_period']} "
-        f"(qty={cowos_shift['shift_qty']:.2f})."
+        f"(qty={cowos_shift['shift_qty']:.4f})."
     )
+
+    sample_cols = [
+        "row_id",
+        "quarter_code",
+        "week_code",
+        "demand_date",
+        "soic_out_week",
+        "actual_soic_out_week_sunday",
+        "sim_soic_out_week_sunday",
+        "soic_out_date",
+        "sim_soic_out_date",
+        "soic_out_month",
+        "sim_soic_out_month",
+        "cowos_out_week",
+        "actual_cowos_out_week_sunday",
+        "sim_cowos_out_week_sunday",
+        "cowos_out_date",
+        "sim_cowos_out_date",
+        "cowos_out_month",
+        "sim_cowos_out_month",
+        "soic_wafer_qty",
+        "interposer_qty",
+    ]
+    sample_cols = [c for c in sample_cols if c in simulated_new.columns]
+    row_sample = _df_to_records(simulated_new.loc[:, sample_cols], limit=200)
 
     return {
         "raw_month_shift_detected": raw_month_shift_detected,
@@ -284,7 +727,22 @@ def detect_ct_shift(
         "cowos_shift_direction": cowos_shift["direction"],
         "soic_shift_qty": float(soic_shift["shift_qty"]),
         "cowos_shift_qty": float(cowos_shift["shift_qty"]),
-        "ct_shift_soic_qty": float(soic_shift["shift_qty"]) if timing_shift_detected else 0.0,
-        "ct_shift_interposer_qty": float(cowos_shift["shift_qty"]) if timing_shift_detected else 0.0,
+        "ct_changed_stages": sorted(changed_stages),
+        "ct_stage_delta_weeks": {k: float(v) for k, v in sorted(stage_delta_weeks.items())},
+        "ct_impacts_soic": bool(soic_impacted),
+        "ct_impacts_interposer": bool(interposer_impacted),
+        "ct_shift_weeks_soic": float(shift_weeks_soic),
+        "ct_shift_weeks_interposer": float(shift_weeks_interposer),
+        "ct_shift_soic_qty": float(soic_shift["shift_qty"]) if (timing_shift_detected and soic_impacted) else 0.0,
+        "ct_shift_interposer_qty": (
+            float(cowos_shift["shift_qty"]) if (timing_shift_detected and interposer_impacted) else 0.0
+        ),
+        "ct_stage_snapshot": stage_snapshot,
+        "ct_sim_rows_sample": row_sample,
+        "ct_soic_month_table": _df_to_records(soic_month_table),
+        "ct_cowos_month_table": _df_to_records(cowos_month_table),
+        "ct_soic_quarter_table": _df_to_records(soic_quarter_table),
+        "ct_cowos_quarter_table": _df_to_records(cowos_quarter_table),
+        "ct_formula_trace": formula_trace,
         "timing_notes": notes,
     }

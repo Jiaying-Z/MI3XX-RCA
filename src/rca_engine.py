@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 import pandas as pd
@@ -33,6 +34,87 @@ def _serialize_distribution(dist: dict[int, float]) -> str:
     return json.dumps({str(k): v for k, v in sorted(dist.items())}, sort_keys=True)
 
 
+def _serialize_json(value: Any) -> str:
+    """Serialize arbitrary evidence payload into JSON string."""
+
+    return json.dumps(value, default=str, sort_keys=False)
+
+
+def _round_half_away_from_zero(value: float) -> int:
+    """Round to nearest integer using half-away-from-zero behavior."""
+
+    v = float(value)
+    if v >= 0:
+        return int(math.floor(v + 0.5))
+    return int(math.ceil(v - 0.5))
+
+
+def _serialize_whole_number_map(dist: dict[int, float]) -> str:
+    """Serialize map values as whole numbers (no decimals)."""
+
+    rounded = {str(k): _round_half_away_from_zero(v) for k, v in sorted(dist.items())}
+    return json.dumps(rounded, sort_keys=True)
+
+
+def _build_output_month_delta_map(
+    old_df: pd.DataFrame,
+    new_df: pd.DataFrame,
+    month_col: str,
+    qty_col: str,
+) -> dict[int, float]:
+    """Build new-old delta map by output month for one qty column."""
+
+    if month_col not in old_df.columns or month_col not in new_df.columns:
+        return {}
+    if qty_col not in old_df.columns or qty_col not in new_df.columns:
+        return {}
+
+    old_work = old_df.loc[:, [month_col, qty_col]].copy()
+    new_work = new_df.loc[:, [month_col, qty_col]].copy()
+    old_work[month_col] = pd.to_numeric(old_work[month_col], errors="coerce")
+    new_work[month_col] = pd.to_numeric(new_work[month_col], errors="coerce")
+    old_work[qty_col] = pd.to_numeric(old_work[qty_col], errors="coerce")
+    new_work[qty_col] = pd.to_numeric(new_work[qty_col], errors="coerce")
+    old_work = old_work.dropna(subset=[month_col, qty_col])
+    new_work = new_work.dropna(subset=[month_col, qty_col])
+
+    old_grp = old_work.groupby(month_col, dropna=False)[qty_col].sum(min_count=1).rename("old")
+    new_grp = new_work.groupby(month_col, dropna=False)[qty_col].sum(min_count=1).rename("new")
+    merged = pd.concat([old_grp, new_grp], axis=1).fillna(0.0)
+    delta = merged["new"] - merged["old"]
+
+    out: dict[int, float] = {}
+    for month_code, value in delta.sort_index().items():
+        month_num = pd.to_numeric(pd.Series([month_code]), errors="coerce").iloc[0]
+        if pd.isna(month_num):
+            continue
+        out[int(month_num)] = float(value)
+    return out
+
+
+def _month_to_quarter_code(month_code: int) -> int:
+    year = int(month_code) // 100
+    month = int(month_code) % 100
+    quarter = (month - 1) // 3 + 1
+    return year * 100 + quarter
+
+
+def _rollup_output_month_to_quarter(month_map: dict[int, float]) -> dict[int, float]:
+    """Roll up month delta map into YYYYQQ quarter delta map."""
+
+    out: dict[int, float] = {}
+    for month_code, value in month_map.items():
+        quarter_code = _month_to_quarter_code(int(month_code))
+        out[quarter_code] = out.get(quarter_code, 0.0) + float(value)
+    return dict(sorted(out.items()))
+
+
+def _top_impact_quarter(quarter_map: dict[int, float]) -> int | None:
+    if not quarter_map:
+        return None
+    return int(max(quarter_map, key=lambda k: abs(float(quarter_map[k]))))
+
+
 def _build_conclusion(evidence: dict[str, Any]) -> str:
     family = str(evidence.get("final_driver_family"))
     primary = str(evidence.get("primary_driver_family"))
@@ -45,7 +127,9 @@ def _build_conclusion(evidence: dict[str, Any]) -> str:
         if bool(evidence.get("pure_demand_override_applied", False)):
             return (
                 "The quarter variance is pure demand-driven. CT fields are unchanged and weekly "
-                "yield fields are unchanged; small residual differences are treated as round-up artifacts."
+                "yield fields are unchanged; small residual differences are treated as round-up artifacts. "
+                f"SOIC impact is reflected in output quarter {evidence.get('soic_top_impact_output_quarter')} "
+                f"and Interposer impact in output quarter {evidence.get('cowos_top_impact_output_quarter')}."
             )
         return (
             "The quarter variance is demand-driven: demand, SOIC wafer qty, and "
@@ -136,6 +220,18 @@ def run_rca_for_case(
     evidence.update(signals)
     evidence.update(contribution)
     evidence.update(ct_shift)
+    for key, default in [
+        ("ct_stage_snapshot", []),
+        ("ct_sim_rows_sample", []),
+        ("ct_soic_month_table", []),
+        ("ct_cowos_month_table", []),
+        ("ct_soic_quarter_table", []),
+        ("ct_cowos_quarter_table", []),
+        ("ct_formula_trace", []),
+        ("ct_stage_delta_weeks", {}),
+    ]:
+        evidence[f"{key}_json"] = _serialize_json(ct_shift.get(key, default))
+        evidence.pop(key, None)
 
     evidence["ct_changed"] = bool(ct_compare.get("ct_changed", False))
     evidence["ct_unchanged_all"] = bool(demand_rule.get("no_ct_change", not evidence["ct_changed"]))
@@ -168,6 +264,35 @@ def run_rca_for_case(
     evidence["new_cowos_out_month_distribution"] = _serialize_distribution(
         case_data["new_cowos_out_month_distribution"]
     )
+
+    soic_output_month_delta_map = _build_output_month_delta_map(
+        case_data["old_current"], case_data["new_current"], "soic_out_month", "soic_wafer_qty"
+    )
+    cowos_output_month_delta_map = _build_output_month_delta_map(
+        case_data["old_current"], case_data["new_current"], "cowos_out_month", "interposer_qty"
+    )
+    soic_output_quarter_delta_map = _rollup_output_month_to_quarter(soic_output_month_delta_map)
+    cowos_output_quarter_delta_map = _rollup_output_month_to_quarter(cowos_output_month_delta_map)
+
+    evidence["soic_output_month_delta_map"] = _serialize_distribution(soic_output_month_delta_map)
+    evidence["cowos_output_month_delta_map"] = _serialize_distribution(cowos_output_month_delta_map)
+    evidence["soic_output_quarter_delta_map"] = _serialize_distribution(soic_output_quarter_delta_map)
+    evidence["cowos_output_quarter_delta_map"] = _serialize_distribution(cowos_output_quarter_delta_map)
+
+    if pure_demand_override_applied:
+        # In pure-demand cases, output-month deltas directly represent demand impact landing.
+        evidence["demand_soic_output_month_impact_map"] = _serialize_whole_number_map(soic_output_month_delta_map)
+        evidence["demand_cowos_output_month_impact_map"] = _serialize_whole_number_map(cowos_output_month_delta_map)
+        evidence["demand_soic_output_quarter_impact_map"] = _serialize_whole_number_map(soic_output_quarter_delta_map)
+        evidence["demand_cowos_output_quarter_impact_map"] = _serialize_whole_number_map(cowos_output_quarter_delta_map)
+    else:
+        evidence["demand_soic_output_month_impact_map"] = _serialize_distribution({})
+        evidence["demand_cowos_output_month_impact_map"] = _serialize_distribution({})
+        evidence["demand_soic_output_quarter_impact_map"] = _serialize_distribution({})
+        evidence["demand_cowos_output_quarter_impact_map"] = _serialize_distribution({})
+
+    evidence["soic_top_impact_output_quarter"] = _top_impact_quarter(soic_output_quarter_delta_map)
+    evidence["cowos_top_impact_output_quarter"] = _top_impact_quarter(cowos_output_quarter_delta_map)
 
     evidence["final_driver_family"] = classification["final_driver_family"]
     evidence["primary_driver_family"] = primary_secondary["primary_driver_family"]
@@ -261,6 +386,12 @@ def run_rca_tables_for_all_flagged_cases(
                 "shift_from_quarter": evidence["shift_from_quarter"],
                 "shift_to_quarter": evidence["shift_to_quarter"],
                 "shift_direction": evidence["shift_direction"],
+                "demand_soic_output_month_impact_map": evidence["demand_soic_output_month_impact_map"],
+                "demand_cowos_output_month_impact_map": evidence["demand_cowos_output_month_impact_map"],
+                "demand_soic_output_quarter_impact_map": evidence["demand_soic_output_quarter_impact_map"],
+                "demand_cowos_output_quarter_impact_map": evidence["demand_cowos_output_quarter_impact_map"],
+                "soic_top_impact_output_quarter": evidence["soic_top_impact_output_quarter"],
+                "cowos_top_impact_output_quarter": evidence["cowos_top_impact_output_quarter"],
             }
         )
         for event in result.events or []:
@@ -321,6 +452,12 @@ def run_rca_for_all_flagged_cases(
         "new_cowos_egu",
         "cowos_egu_delta_pct",
         "changed_ct_fields",
+        "ct_changed_stages",
+        "ct_stage_delta_weeks_json",
+        "ct_impacts_soic",
+        "ct_impacts_interposer",
+        "ct_shift_weeks_soic",
+        "ct_shift_weeks_interposer",
         "changed_yield_fields",
         "changed_yield_weeks",
         "timing_shift_detected",
@@ -329,6 +466,19 @@ def run_rca_for_all_flagged_cases(
         "soic_shift_to_month",
         "cowos_shift_from_month",
         "cowos_shift_to_month",
+        "demand_soic_output_month_impact_map",
+        "demand_cowos_output_month_impact_map",
+        "demand_soic_output_quarter_impact_map",
+        "demand_cowos_output_quarter_impact_map",
+        "soic_top_impact_output_quarter",
+        "cowos_top_impact_output_quarter",
+        "ct_stage_snapshot_json",
+        "ct_sim_rows_sample_json",
+        "ct_soic_month_table_json",
+        "ct_cowos_month_table_json",
+        "ct_soic_quarter_table_json",
+        "ct_cowos_quarter_table_json",
+        "ct_formula_trace_json",
         "shift_start_week",
         "shift_from_quarter",
         "shift_to_quarter",

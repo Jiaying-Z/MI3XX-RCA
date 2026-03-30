@@ -6,6 +6,7 @@ Run:
 
 from __future__ import annotations
 
+import json
 from io import BytesIO
 from typing import Any
 
@@ -45,6 +46,110 @@ def _df_to_csv_bytes(df: pd.DataFrame) -> bytes:
     """Convert a DataFrame to CSV bytes for download."""
 
     return df.to_csv(index=False).encode("utf-8")
+
+
+def _parse_json_payload(value: Any, default: Any) -> Any:
+    """Parse JSON payload from RCA evidence cell."""
+
+    if value is None:
+        return default
+    if isinstance(value, float) and pd.isna(value):
+        return default
+    if isinstance(value, (list, dict)):
+        return value
+
+    text = str(value).strip()
+    if not text:
+        return default
+    try:
+        return json.loads(text)
+    except Exception:
+        return default
+
+
+def _payload_to_df(value: Any) -> pd.DataFrame:
+    payload = _parse_json_payload(value, [])
+    if isinstance(payload, list):
+        if not payload:
+            return pd.DataFrame()
+        if all(isinstance(x, dict) for x in payload):
+            return pd.DataFrame(payload)
+        return pd.DataFrame({"value": payload})
+    if isinstance(payload, dict):
+        return pd.DataFrame([payload])
+    return pd.DataFrame()
+
+
+def _render_ct_simulation_detail(case_row: pd.Series) -> None:
+    """Render detailed CT simulation tables for one selected RCA case."""
+
+    st.markdown("**CT Simulation Detail**")
+    stage_df = _payload_to_df(case_row.get("ct_stage_snapshot_json"))
+    if not stage_df.empty:
+        st.markdown("CT Stage Snapshot")
+        st.dataframe(stage_df, use_container_width=True)
+    else:
+        st.info("No CT simulation stage snapshot for this case.")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("SOIC Output-Month Simulation")
+        soic_month_df = _payload_to_df(case_row.get("ct_soic_month_table_json"))
+        st.dataframe(soic_month_df, use_container_width=True)
+    with c2:
+        st.markdown("COWOS Output-Month Simulation")
+        cowos_month_df = _payload_to_df(case_row.get("ct_cowos_month_table_json"))
+        st.dataframe(cowos_month_df, use_container_width=True)
+
+    q1, q2 = st.columns(2)
+    with q1:
+        st.markdown("SOIC Output-Quarter Rollup")
+        soic_quarter_df = _payload_to_df(case_row.get("ct_soic_quarter_table_json"))
+        st.dataframe(soic_quarter_df, use_container_width=True)
+    with q2:
+        st.markdown("COWOS Output-Quarter Rollup")
+        cowos_quarter_df = _payload_to_df(case_row.get("ct_cowos_quarter_table_json"))
+        st.dataframe(cowos_quarter_df, use_container_width=True)
+
+    if st.checkbox("Show row-level CT simulation sample", value=False, key="show_ct_row_sample"):
+        row_sample_df = _payload_to_df(case_row.get("ct_sim_rows_sample_json"))
+        if row_sample_df.empty:
+            st.info("No row-level simulation sample available.")
+        else:
+            st.dataframe(row_sample_df, use_container_width=True)
+
+    st.markdown("Calculation Logic")
+    formula_payload = _parse_json_payload(case_row.get("ct_formula_trace_json"), [])
+    if isinstance(formula_payload, list) and formula_payload:
+        for line in formula_payload:
+            st.write(f"- {line}")
+    else:
+        st.info("No CT formula trace available.")
+
+    if not stage_df.empty:
+        st.download_button(
+            "Download CT stage snapshot CSV",
+            data=_df_to_csv_bytes(stage_df),
+            file_name=f"ct_stage_snapshot_{case_row.get('psf', 'case')}_{case_row.get('quarter_code', 'q')}.csv",
+            mime="text/csv",
+            key="download_ct_stage_snapshot",
+        )
+    if not soic_month_df.empty:
+        st.download_button(
+            "Download SOIC CT month simulation CSV",
+            data=_df_to_csv_bytes(soic_month_df),
+            file_name=f"ct_soic_month_{case_row.get('psf', 'case')}_{case_row.get('quarter_code', 'q')}.csv",
+            mime="text/csv",
+            key="download_ct_soic_month",
+        )
+    if not cowos_month_df.empty:
+        st.download_button(
+            "Download COWOS CT month simulation CSV",
+            data=_df_to_csv_bytes(cowos_month_df),
+            file_name=f"ct_cowos_month_{case_row.get('psf', 'case')}_{case_row.get('quarter_code', 'q')}.csv",
+            mime="text/csv",
+            key="download_ct_cowos_month",
+        )
 
 
 def _render_ingestion_summary(result: Phase1PipelineResult) -> None:
@@ -183,12 +288,21 @@ def _render_rca_table(result: Phase1PipelineResult) -> None:
         "secondary_driver_family",
         "confidence",
         "conclusion",
+        "changed_ct_fields",
+        "ct_changed_stages",
+        "ct_stage_delta_weeks_json",
+        "ct_impacts_soic",
+        "ct_impacts_interposer",
+        "ct_shift_weeks_soic",
+        "ct_shift_weeks_interposer",
         "demand_contribution_soic_qty",
         "yield_contribution_soic_qty",
         "ct_shift_soic_qty",
         "demand_contribution_interposer_qty",
         "yield_contribution_interposer_qty",
         "ct_shift_interposer_qty",
+        "soic_top_impact_output_quarter",
+        "cowos_top_impact_output_quarter",
         "timing_shift_detected",
         "shift_direction",
         "shift_from_quarter",
@@ -217,6 +331,8 @@ def _render_rca_table(result: Phase1PipelineResult) -> None:
         selected_idx = case_labels.index(selected_label)
         selected_explanation = str(view_df.iloc[selected_idx]["explanation"])
         st.text_area("Explanation", value=selected_explanation, height=320)
+        selected_row = view_df.iloc[selected_idx]
+        _render_ct_simulation_detail(selected_row)
 
 
 def _render_results(result: Phase1PipelineResult) -> None:

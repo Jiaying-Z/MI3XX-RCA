@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from .rca_signals import is_nan
@@ -26,6 +27,25 @@ def _fmt_list(value: Any) -> str:
         if not value:
             return "None"
         return ", ".join(str(x) for x in value)
+    return str(value)
+
+
+def _fmt_formula_trace(value: Any) -> str:
+    if value is None:
+        return "None"
+    if isinstance(value, list):
+        return "; ".join(str(x) for x in value) if value else "None"
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return "None"
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return "; ".join(str(x) for x in parsed) if parsed else "None"
+        except Exception:
+            return text
+        return text
     return str(value)
 
 
@@ -68,8 +88,16 @@ def build_explanation(
         ),
         (
             f"- Changed CT fields: {_fmt_list(evidence.get('changed_ct_fields'))}; "
+            f"Changed CT stages: {_fmt_list(evidence.get('ct_changed_stages'))}; "
+            f"CT stage delta weeks: {_fmt_list(evidence.get('ct_stage_delta_weeks_json'))}; "
+            f"CT impacts: SOIC={evidence.get('ct_impacts_soic')}, "
+            f"Interposer={evidence.get('ct_impacts_interposer')}; "
             f"Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}; "
             f"Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
+        ),
+        (
+            f"- CT simulated shift weeks: SOIC={_fmt_num(evidence.get('ct_shift_weeks_soic', float('nan')))}, "
+            f"Interposer={_fmt_num(evidence.get('ct_shift_weeks_interposer', float('nan')))}."
         ),
         (
             f"- SOIC month shift: {evidence.get('soic_shift_from_month')} -> "
@@ -92,12 +120,31 @@ def build_explanation(
             "impact landing is output-month-based (soic_out_month for SOIC, "
             "cowos_out_month for Interposer)."
         ),
+        (
+            f"- Top impacted output quarter: SOIC={evidence.get('soic_top_impact_output_quarter')}, "
+            f"Interposer={evidence.get('cowos_top_impact_output_quarter')}."
+        ),
+        (
+            f"- CT simulation formulas: {_fmt_formula_trace(evidence.get('ct_formula_trace_json'))}."
+        ),
     ]
 
     if bool(evidence.get("pure_demand_override_applied", False)):
         lines.append(
             "- Pure demand override applied: CT and weekly yields are unchanged; "
             "small residual differences are treated as round-up artifacts."
+        )
+        lines.append(
+            f"- Demand impact by SOIC output month: {evidence.get('demand_soic_output_month_impact_map')}."
+        )
+        lines.append(
+            f"- Demand impact by COWOS output month: {evidence.get('demand_cowos_output_month_impact_map')}."
+        )
+        lines.append(
+            f"- Demand impact by SOIC output quarter: {evidence.get('demand_soic_output_quarter_impact_map')}."
+        )
+        lines.append(
+            f"- Demand impact by COWOS output quarter: {evidence.get('demand_cowos_output_quarter_impact_map')}."
         )
 
     if bool(evidence.get("timing_shift_detected")):
