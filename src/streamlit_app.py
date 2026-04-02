@@ -7,12 +7,14 @@ Run:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from io import BytesIO
 from typing import Any
 
 import pandas as pd
 import streamlit as st
 
+from .compare import compare_quarterly_soic_wafer
 from .config import DEFAULT_DELTA_THRESHOLD, REQUIRED_PHASE1_COLUMNS
 from .pipeline import Phase1PipelineResult, run_phase1_pipeline
 from .rca_config import RCAConfig
@@ -46,6 +48,315 @@ def _df_to_csv_bytes(df: pd.DataFrame) -> bytes:
     """Convert a DataFrame to CSV bytes for download."""
 
     return df.to_csv(index=False).encode("utf-8")
+
+
+def _sorted_numeric_columns(columns: list[object]) -> list[object]:
+    numeric_cols: list[tuple[int, object]] = []
+    other_cols: list[object] = []
+    for col in columns:
+        try:
+            numeric_cols.append((int(col), col))
+        except (TypeError, ValueError):
+            other_cols.append(col)
+    numeric_cols.sort(key=lambda x: x[0])
+    other_cols.sort(key=lambda x: str(x))
+    return [x[1] for x in numeric_cols] + other_cols
+
+
+def _extract_file_stem(file_name: str | None, fallback: str) -> str:
+    if not file_name:
+        return fallback
+    return Path(str(file_name)).stem or fallback
+
+
+def _resolve_report_names(
+    soic_grouped: pd.DataFrame,
+    old_report_name_hint: str,
+    new_report_name_hint: str,
+) -> tuple[str, str]:
+    """Resolve old/new report names from hints with grouped-data fallback."""
+
+    if soic_grouped.empty or "report_name" not in soic_grouped.columns:
+        return old_report_name_hint, new_report_name_hint
+
+    available = [str(x) for x in soic_grouped["report_name"].dropna().tolist()]
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for name in available:
+        if name not in seen:
+            seen.add(name)
+            ordered.append(name)
+
+    if not ordered:
+        return old_report_name_hint, new_report_name_hint
+
+    old_name = old_report_name_hint if old_report_name_hint in seen else ordered[0]
+    if new_report_name_hint in seen and new_report_name_hint != old_name:
+        new_name = new_report_name_hint
+    else:
+        candidates = [x for x in ordered if x != old_name]
+        new_name = candidates[0] if candidates else old_name
+    return old_name, new_name
+
+
+def _build_soic_report_pivot(soic_grouped: pd.DataFrame, report_name: str) -> pd.DataFrame:
+    """Build one SOIC pivot for a specific report name."""
+
+    if soic_grouped.empty:
+        return pd.DataFrame(columns=["psf"])
+
+    subset = soic_grouped.loc[soic_grouped["report_name"] == report_name].copy()
+    if subset.empty:
+        return pd.DataFrame(columns=["psf"])
+
+    pivot = subset.pivot_table(
+        index="psf",
+        columns="soic_out_month",
+        values="soic_wafer_qty",
+        aggfunc="sum",
+        fill_value=0,
+    )
+    pivot = pivot.reindex(columns=_sorted_numeric_columns(list(pivot.columns)), fill_value=0)
+    pivot = pivot.reset_index()
+    pivot.columns.name = None
+
+    for col in [c for c in pivot.columns if c != "psf"]:
+        pivot[col] = pd.to_numeric(pivot[col], errors="coerce").fillna(0).astype("Int64")
+    return pivot
+
+
+def _build_soic_delta_pivot(old_pivot: pd.DataFrame, new_pivot: pd.DataFrame) -> pd.DataFrame:
+    """Build SOIC delta pivot = new - old with full outer alignment."""
+
+    old_work = old_pivot.copy()
+    new_work = new_pivot.copy()
+    if "psf" not in old_work.columns:
+        old_work["psf"] = pd.Series(dtype="string")
+    if "psf" not in new_work.columns:
+        new_work["psf"] = pd.Series(dtype="string")
+
+    old_work = old_work.set_index("psf")
+    new_work = new_work.set_index("psf")
+
+    old_cols = [c for c in old_work.columns]
+    new_cols = [c for c in new_work.columns]
+    month_cols = _sorted_numeric_columns(list(set(old_cols) | set(new_cols)))
+
+    all_psf = old_work.index.union(new_work.index)
+    old_aligned = old_work.reindex(index=all_psf, columns=month_cols, fill_value=0)
+    new_aligned = new_work.reindex(index=all_psf, columns=month_cols, fill_value=0)
+
+    delta = new_aligned.subtract(old_aligned, fill_value=0)
+    for col in delta.columns:
+        delta[col] = pd.to_numeric(delta[col], errors="coerce").fillna(0).astype("Int64")
+
+    return delta.reset_index()
+
+
+def _build_cowos_report_pivot(cowos_grouped: pd.DataFrame, report_name: str) -> pd.DataFrame:
+    """Build one COWOS pivot for a specific report name."""
+
+    if cowos_grouped.empty:
+        return pd.DataFrame(columns=["psf"])
+
+    subset = cowos_grouped.loc[cowos_grouped["report_name"] == report_name].copy()
+    if subset.empty:
+        return pd.DataFrame(columns=["psf"])
+
+    pivot = subset.pivot_table(
+        index="psf",
+        columns="cowos_out_month",
+        values="interposer_qty",
+        aggfunc="sum",
+        fill_value=0,
+    )
+    pivot = pivot.reindex(columns=_sorted_numeric_columns(list(pivot.columns)), fill_value=0)
+    pivot = pivot.reset_index()
+    pivot.columns.name = None
+
+    for col in [c for c in pivot.columns if c != "psf"]:
+        pivot[col] = pd.to_numeric(pivot[col], errors="coerce").fillna(0).astype("Int64")
+    return pivot
+
+
+def _build_cowos_delta_pivot(old_pivot: pd.DataFrame, new_pivot: pd.DataFrame) -> pd.DataFrame:
+    """Build COWOS delta pivot = new - old with full outer alignment."""
+
+    old_work = old_pivot.copy()
+    new_work = new_pivot.copy()
+    if "psf" not in old_work.columns:
+        old_work["psf"] = pd.Series(dtype="string")
+    if "psf" not in new_work.columns:
+        new_work["psf"] = pd.Series(dtype="string")
+
+    old_work = old_work.set_index("psf")
+    new_work = new_work.set_index("psf")
+
+    old_cols = [c for c in old_work.columns]
+    new_cols = [c for c in new_work.columns]
+    month_cols = _sorted_numeric_columns(list(set(old_cols) | set(new_cols)))
+
+    all_psf = old_work.index.union(new_work.index)
+    old_aligned = old_work.reindex(index=all_psf, columns=month_cols, fill_value=0)
+    new_aligned = new_work.reindex(index=all_psf, columns=month_cols, fill_value=0)
+
+    delta = new_aligned.subtract(old_aligned, fill_value=0)
+    for col in delta.columns:
+        delta[col] = pd.to_numeric(delta[col], errors="coerce").fillna(0).astype("Int64")
+
+    return delta.reset_index()
+
+
+def _month_code_to_quarter_code(month_series: pd.Series) -> pd.Series:
+    """Convert YYYYMM month codes into YYYYQQ quarter codes."""
+
+    numeric = pd.to_numeric(month_series, errors="coerce")
+    year = (numeric // 100).astype("Int64")
+    month = (numeric % 100).astype("Int64")
+    quarter = ((month - 1) // 3 + 1).astype("Int64")
+
+    out = (year * 100 + quarter).astype("Int64")
+    invalid_month = month.isna() | (month < 1) | (month > 12)
+    out = out.where(~invalid_month, pd.NA)
+    return out
+
+
+def _build_soic_quarter_report_pivot(soic_grouped: pd.DataFrame, report_name: str) -> pd.DataFrame:
+    """Build SOIC output-quarter pivot for one report.
+
+    Quarter is derived from `soic_out_month` (output landing timeline).
+    """
+
+    if soic_grouped.empty:
+        return pd.DataFrame(columns=["psf"])
+
+    subset = soic_grouped.loc[soic_grouped["report_name"] == report_name].copy()
+    if subset.empty:
+        return pd.DataFrame(columns=["psf"])
+
+    subset["soic_out_quarter"] = _month_code_to_quarter_code(subset["soic_out_month"])
+    subset = subset.dropna(subset=["soic_out_quarter"]).copy()
+    if subset.empty:
+        return pd.DataFrame(columns=["psf"])
+
+    grouped = (
+        subset.groupby(["psf", "soic_out_quarter"], dropna=False, as_index=False)
+        .agg(soic_wafer_qty=("soic_wafer_qty", "sum"))
+        .sort_values(["psf", "soic_out_quarter"], kind="stable")
+        .reset_index(drop=True)
+    )
+
+    pivot = grouped.pivot_table(
+        index="psf",
+        columns="soic_out_quarter",
+        values="soic_wafer_qty",
+        aggfunc="sum",
+        fill_value=0,
+    )
+    pivot = pivot.reindex(columns=_sorted_numeric_columns(list(pivot.columns)), fill_value=0)
+    pivot = pivot.reset_index()
+    pivot.columns.name = None
+
+    for col in [c for c in pivot.columns if c != "psf"]:
+        pivot[col] = pd.to_numeric(pivot[col], errors="coerce").fillna(0).astype("Int64")
+    return pivot
+
+
+def _build_soic_quarter_delta_pivot(old_pivot: pd.DataFrame, new_pivot: pd.DataFrame) -> pd.DataFrame:
+    """Build SOIC output-quarter delta pivot = new - old with full outer alignment."""
+
+    old_work = old_pivot.copy()
+    new_work = new_pivot.copy()
+    if "psf" not in old_work.columns:
+        old_work["psf"] = pd.Series(dtype="string")
+    if "psf" not in new_work.columns:
+        new_work["psf"] = pd.Series(dtype="string")
+
+    old_work = old_work.set_index("psf")
+    new_work = new_work.set_index("psf")
+
+    old_cols = [c for c in old_work.columns]
+    new_cols = [c for c in new_work.columns]
+    quarter_cols = _sorted_numeric_columns(list(set(old_cols) | set(new_cols)))
+
+    all_psf = old_work.index.union(new_work.index)
+    old_aligned = old_work.reindex(index=all_psf, columns=quarter_cols, fill_value=0)
+    new_aligned = new_work.reindex(index=all_psf, columns=quarter_cols, fill_value=0)
+
+    delta = new_aligned.subtract(old_aligned, fill_value=0)
+    for col in delta.columns:
+        delta[col] = pd.to_numeric(delta[col], errors="coerce").fillna(0).astype("Int64")
+
+    return delta.reset_index()
+
+
+def _build_interposer_quarter_report_pivot(cowos_grouped: pd.DataFrame, report_name: str) -> pd.DataFrame:
+    """Build Interposer output-quarter pivot for one report.
+
+    Quarter is derived from `cowos_out_month` (output landing timeline).
+    """
+
+    if cowos_grouped.empty:
+        return pd.DataFrame(columns=["psf"])
+
+    subset = cowos_grouped.loc[cowos_grouped["report_name"] == report_name].copy()
+    if subset.empty:
+        return pd.DataFrame(columns=["psf"])
+
+    subset["cowos_out_quarter"] = _month_code_to_quarter_code(subset["cowos_out_month"])
+    subset = subset.dropna(subset=["cowos_out_quarter"]).copy()
+    if subset.empty:
+        return pd.DataFrame(columns=["psf"])
+
+    grouped = (
+        subset.groupby(["psf", "cowos_out_quarter"], dropna=False, as_index=False)
+        .agg(interposer_qty=("interposer_qty", "sum"))
+        .sort_values(["psf", "cowos_out_quarter"], kind="stable")
+        .reset_index(drop=True)
+    )
+
+    pivot = grouped.pivot_table(
+        index="psf",
+        columns="cowos_out_quarter",
+        values="interposer_qty",
+        aggfunc="sum",
+        fill_value=0,
+    )
+    pivot = pivot.reindex(columns=_sorted_numeric_columns(list(pivot.columns)), fill_value=0)
+    pivot = pivot.reset_index()
+    pivot.columns.name = None
+
+    for col in [c for c in pivot.columns if c != "psf"]:
+        pivot[col] = pd.to_numeric(pivot[col], errors="coerce").fillna(0).astype("Int64")
+    return pivot
+
+
+def _build_interposer_quarter_delta_pivot(old_pivot: pd.DataFrame, new_pivot: pd.DataFrame) -> pd.DataFrame:
+    """Build Interposer output-quarter delta pivot = new - old with full outer alignment."""
+
+    old_work = old_pivot.copy()
+    new_work = new_pivot.copy()
+    if "psf" not in old_work.columns:
+        old_work["psf"] = pd.Series(dtype="string")
+    if "psf" not in new_work.columns:
+        new_work["psf"] = pd.Series(dtype="string")
+
+    old_work = old_work.set_index("psf")
+    new_work = new_work.set_index("psf")
+
+    old_cols = [c for c in old_work.columns]
+    new_cols = [c for c in new_work.columns]
+    quarter_cols = _sorted_numeric_columns(list(set(old_cols) | set(new_cols)))
+
+    all_psf = old_work.index.union(new_work.index)
+    old_aligned = old_work.reindex(index=all_psf, columns=quarter_cols, fill_value=0)
+    new_aligned = new_work.reindex(index=all_psf, columns=quarter_cols, fill_value=0)
+
+    delta = new_aligned.subtract(old_aligned, fill_value=0)
+    for col in delta.columns:
+        delta[col] = pd.to_numeric(delta[col], errors="coerce").fillna(0).astype("Int64")
+
+    return delta.reset_index()
 
 
 def _parse_json_payload(value: Any, default: Any) -> Any:
@@ -186,14 +497,22 @@ def _render_dataframe_block(
     )
 
 
-def _render_comparison_table(df: pd.DataFrame) -> None:
-    """Render comparison table with formatting and filters."""
+def _render_comparison_block(
+    *,
+    title: str,
+    df: pd.DataFrame,
+    old_value_col: str,
+    new_value_col: str,
+    key_prefix: str,
+    csv_name: str,
+) -> None:
+    """Render one comparison table block with metrics, highlight, and download."""
 
-    st.subheader("Quarterly Demand Comparison")
+    st.subheader(title)
 
-    flagged_count = int(df["flag_gt_5pct"].sum())
-    new_count = int((df["change_type"] == "new").sum())
-    dropped_count = int((df["change_type"] == "dropped").sum())
+    flagged_count = int(df["flag_gt_5pct"].sum()) if "flag_gt_5pct" in df.columns else 0
+    new_count = int((df["change_type"] == "new").sum()) if "change_type" in df.columns else 0
+    dropped_count = int((df["change_type"] == "dropped").sum()) if "change_type" in df.columns else 0
 
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Rows", len(df))
@@ -201,32 +520,87 @@ def _render_comparison_table(df: pd.DataFrame) -> None:
     col3.metric("New", new_count)
     col4.metric("Dropped", dropped_count)
 
-    show_flagged_only = st.checkbox("Show flagged rows only", value=False)
+    show_flagged_only = st.checkbox(
+        "Show flagged rows only",
+        value=False,
+        key=f"{key_prefix}_show_flagged_only",
+    )
     view_df = df[df["flag_gt_5pct"]].copy() if show_flagged_only else df.copy()
 
     formatters: dict[str, Any] = {
-        "old_demand": "{:.0f}",
-        "new_demand": "{:.0f}",
+        old_value_col: "{:.0f}",
+        new_value_col: "{:.0f}",
         "delta_abs": "{:.0f}",
         "delta_pct": "{:.2%}",
     }
 
     try:
         styled = view_df.style.format(formatters).apply(
-            lambda row: ["background-color: #fff3e0" if bool(row["flag_gt_5pct"]) else "" for _ in row],
+            lambda row: ["background-color: #fff3e0" if bool(row.get("flag_gt_5pct", False)) else "" for _ in row],
             axis=1,
         )
         st.dataframe(styled, use_container_width=True)
     except Exception:
-        # Fallback for environments where Styler rendering is limited.
         st.dataframe(view_df, use_container_width=True)
 
     st.download_button(
         "Download comparison CSV",
         data=_df_to_csv_bytes(view_df),
-        file_name="quarterly_comparison.csv",
+        file_name=csv_name,
         mime="text/csv",
-        key="download_comparison",
+        key=f"{key_prefix}_download",
+    )
+
+
+def _build_soic_quarter_comparison_for_ui(result: Phase1PipelineResult) -> pd.DataFrame:
+    """Build SOIC output-quarter comparison table for Comparison tab."""
+
+    run_meta = st.session_state.get("phase1_run_meta", {})
+    old_report_name_hint = str(run_meta.get("old_report_name", "old_report"))
+    new_report_name_hint = str(run_meta.get("new_report_name", "new_report"))
+    threshold = float(run_meta.get("threshold", DEFAULT_DELTA_THRESHOLD))
+
+    old_report_name, new_report_name = _resolve_report_names(
+        result.soic_grouped,
+        old_report_name_hint=old_report_name_hint,
+        new_report_name_hint=new_report_name_hint,
+    )
+
+    old_soic = result.soic_grouped.loc[
+        result.soic_grouped["report_name"] == old_report_name,
+        ["psf", "soic_out_month", "soic_wafer_qty"],
+    ]
+    new_soic = result.soic_grouped.loc[
+        result.soic_grouped["report_name"] == new_report_name,
+        ["psf", "soic_out_month", "soic_wafer_qty"],
+    ]
+    return compare_quarterly_soic_wafer(
+        old_soic_df=old_soic,
+        new_soic_df=new_soic,
+        threshold=threshold,
+    )
+
+
+def _render_comparison_table(result: Phase1PipelineResult) -> None:
+    """Render comparison tab tables for demand and SOIC wafer quantities."""
+
+    _render_comparison_block(
+        title="Quarterly Demand Comparison",
+        df=result.comparison,
+        old_value_col="old_demand",
+        new_value_col="new_demand",
+        key_prefix="comparison_demand",
+        csv_name="quarterly_demand_comparison.csv",
+    )
+
+    soic_comparison_df = _build_soic_quarter_comparison_for_ui(result)
+    _render_comparison_block(
+        title="Quarterly SOIC Wafer Comparison (from SOIC Out Month)",
+        df=soic_comparison_df,
+        old_value_col="old_soic_wafer_qty",
+        new_value_col="new_soic_wafer_qty",
+        key_prefix="comparison_soic_wafer",
+        csv_name="quarterly_soic_wafer_comparison.csv",
     )
 
 
@@ -367,11 +741,42 @@ def _render_results(result: Phase1PipelineResult) -> None:
             csv_name="soic_grouped.csv",
             key_prefix="soic_grouped",
         )
+
+        run_meta = st.session_state.get("phase1_run_meta", {})
+        old_report_name_hint = str(run_meta.get("old_report_name", "old_report"))
+        new_report_name_hint = str(run_meta.get("new_report_name", "new_report"))
+        old_report_name, new_report_name = _resolve_report_names(
+            result.soic_grouped,
+            old_report_name_hint=old_report_name_hint,
+            new_report_name_hint=new_report_name_hint,
+        )
+        old_source_file = run_meta.get("old_source_file")
+        new_source_file = run_meta.get("new_source_file")
+
+        old_pivot = _build_soic_report_pivot(result.soic_grouped, old_report_name)
+        new_pivot = _build_soic_report_pivot(result.soic_grouped, new_report_name)
+        delta_pivot = _build_soic_delta_pivot(old_pivot, new_pivot)
+
+        old_title = _extract_file_stem(old_source_file, old_report_name)
+        new_title = _extract_file_stem(new_source_file, new_report_name)
+
         _render_dataframe_block(
-            title="SOIC pivot",
-            df=result.soic_pivot,
-            csv_name="soic_pivot.csv",
-            key_prefix="soic_pivot",
+            title=old_title,
+            df=old_pivot,
+            csv_name=f"{old_title}_soic_pivot.csv",
+            key_prefix="soic_pivot_old",
+        )
+        _render_dataframe_block(
+            title=new_title,
+            df=new_pivot,
+            csv_name=f"{new_title}_soic_pivot.csv",
+            key_prefix="soic_pivot_new",
+        )
+        _render_dataframe_block(
+            title="Delta (New - Old)",
+            df=delta_pivot,
+            csv_name="soic_pivot_delta_new_minus_old.csv",
+            key_prefix="soic_pivot_delta",
         )
 
     with tabs[2]:
@@ -381,11 +786,42 @@ def _render_results(result: Phase1PipelineResult) -> None:
             csv_name="cowos_grouped.csv",
             key_prefix="cowos_grouped",
         )
+
+        run_meta = st.session_state.get("phase1_run_meta", {})
+        old_report_name_hint = str(run_meta.get("old_report_name", "old_report"))
+        new_report_name_hint = str(run_meta.get("new_report_name", "new_report"))
+        old_report_name, new_report_name = _resolve_report_names(
+            result.cowos_grouped,
+            old_report_name_hint=old_report_name_hint,
+            new_report_name_hint=new_report_name_hint,
+        )
+        old_source_file = run_meta.get("old_source_file")
+        new_source_file = run_meta.get("new_source_file")
+
+        old_pivot = _build_cowos_report_pivot(result.cowos_grouped, old_report_name)
+        new_pivot = _build_cowos_report_pivot(result.cowos_grouped, new_report_name)
+        delta_pivot = _build_cowos_delta_pivot(old_pivot, new_pivot)
+
+        old_title = _extract_file_stem(old_source_file, old_report_name)
+        new_title = _extract_file_stem(new_source_file, new_report_name)
+
         _render_dataframe_block(
-            title="COWOS pivot",
-            df=result.cowos_pivot,
-            csv_name="cowos_pivot.csv",
-            key_prefix="cowos_pivot",
+            title=old_title,
+            df=old_pivot,
+            csv_name=f"{old_title}_cowos_pivot.csv",
+            key_prefix="cowos_pivot_old",
+        )
+        _render_dataframe_block(
+            title=new_title,
+            df=new_pivot,
+            csv_name=f"{new_title}_cowos_pivot.csv",
+            key_prefix="cowos_pivot_new",
+        )
+        _render_dataframe_block(
+            title="Delta (New - Old)",
+            df=delta_pivot,
+            csv_name="cowos_pivot_delta_new_minus_old.csv",
+            key_prefix="cowos_pivot_delta",
         )
 
     with tabs[3]:
@@ -402,8 +838,72 @@ def _render_results(result: Phase1PipelineResult) -> None:
             key_prefix="quarterly_pivot",
         )
 
+        st.markdown("**SOIC Output-Quarter Pivot (from SOIC Out Month)**")
+        run_meta = st.session_state.get("phase1_run_meta", {})
+        old_report_name_hint = str(run_meta.get("old_report_name", "old_report"))
+        new_report_name_hint = str(run_meta.get("new_report_name", "new_report"))
+        old_report_name, new_report_name = _resolve_report_names(
+            result.soic_grouped,
+            old_report_name_hint=old_report_name_hint,
+            new_report_name_hint=new_report_name_hint,
+        )
+        old_source_file = run_meta.get("old_source_file")
+        new_source_file = run_meta.get("new_source_file")
+
+        soic_old_pivot = _build_soic_quarter_report_pivot(result.soic_grouped, old_report_name)
+        soic_new_pivot = _build_soic_quarter_report_pivot(result.soic_grouped, new_report_name)
+        soic_delta_pivot = _build_soic_quarter_delta_pivot(soic_old_pivot, soic_new_pivot)
+
+        old_title = _extract_file_stem(old_source_file, old_report_name)
+        new_title = _extract_file_stem(new_source_file, new_report_name)
+
+        _render_dataframe_block(
+            title=old_title,
+            df=soic_old_pivot,
+            csv_name=f"{old_title}_soic_quarter_pivot.csv",
+            key_prefix="soic_quarter_pivot_old",
+        )
+        _render_dataframe_block(
+            title=new_title,
+            df=soic_new_pivot,
+            csv_name=f"{new_title}_soic_quarter_pivot.csv",
+            key_prefix="soic_quarter_pivot_new",
+        )
+        _render_dataframe_block(
+            title="Delta (New - Old)",
+            df=soic_delta_pivot,
+            csv_name="soic_quarter_pivot_delta_new_minus_old.csv",
+            key_prefix="soic_quarter_pivot_delta",
+        )
+
+        st.markdown("**Interposer Output-Quarter Pivot (from COWOS Out Month)**")
+        interposer_old_pivot = _build_interposer_quarter_report_pivot(result.cowos_grouped, old_report_name)
+        interposer_new_pivot = _build_interposer_quarter_report_pivot(result.cowos_grouped, new_report_name)
+        interposer_delta_pivot = _build_interposer_quarter_delta_pivot(
+            interposer_old_pivot, interposer_new_pivot
+        )
+
+        _render_dataframe_block(
+            title=old_title,
+            df=interposer_old_pivot,
+            csv_name=f"{old_title}_interposer_quarter_pivot.csv",
+            key_prefix="interposer_quarter_pivot_old",
+        )
+        _render_dataframe_block(
+            title=new_title,
+            df=interposer_new_pivot,
+            csv_name=f"{new_title}_interposer_quarter_pivot.csv",
+            key_prefix="interposer_quarter_pivot_new",
+        )
+        _render_dataframe_block(
+            title="Delta (New - Old)",
+            df=interposer_delta_pivot,
+            csv_name="interposer_quarter_pivot_delta_new_minus_old.csv",
+            key_prefix="interposer_quarter_pivot_delta",
+        )
+
     with tabs[4]:
-        _render_comparison_table(result.comparison)
+        _render_comparison_table(result)
 
     with tabs[5]:
         _render_rca_table(result)
@@ -495,6 +995,13 @@ def main() -> None:
                     threshold=threshold_pct / 100.0,
                 )
                 st.session_state["phase1_result"] = result
+                st.session_state["phase1_run_meta"] = {
+                    "old_report_name": old_report_name.strip() or "old_report",
+                    "new_report_name": new_report_name.strip() or "new_report",
+                    "old_source_file": old_file.name,
+                    "new_source_file": new_file.name,
+                    "threshold": threshold_pct / 100.0,
+                }
                 st.session_state.pop("phase2_rca_result", None)
                 st.session_state.pop("rca_case_select", None)
 

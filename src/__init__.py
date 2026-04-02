@@ -1,6 +1,6 @@
 """Phase 1 report comparison pipeline package."""
 
-from .compare import compare_quarterly_demand
+from .compare import compare_quarterly_demand, compare_quarterly_soic_wafer
 from .io_utils import build_ingestion_summary, load_excel_report, print_ingestion_summary
 from .pipeline import Phase1PipelineResult, run_phase1_pipeline
 from .rca_config import RCAConfig
@@ -33,6 +33,7 @@ __all__ = [
     "build_quarterly_pivot_display",
     "build_soic_monthly_summary",
     "compare_quarterly_demand",
+    "compare_quarterly_soic_wafer",
     "load_excel_report",
     "normalize_headers",
     "print_ingestion_summary",
