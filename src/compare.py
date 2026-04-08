@@ -11,12 +11,24 @@ from .schema import SchemaValidationError, find_missing_columns
 
 _QUARTERLY_MIN_COLUMNS = ["psf", "quarter_code", "product_demand"]
 _SOIC_QUARTERLY_MIN_COLUMNS = ["psf", "soic_out_month", "soic_wafer_qty"]
+_INTERPOSER_QUARTERLY_MIN_COLUMNS = ["psf", "cowos_out_month", "interposer_qty"]
 
 _SOIC_COMPARISON_OUTPUT_COLUMNS = [
     "psf",
     "quarter_code",
     "old_soic_wafer_qty",
     "new_soic_wafer_qty",
+    "delta_abs",
+    "delta_pct",
+    "change_type",
+    "flag_gt_5pct",
+]
+
+_INTERPOSER_COMPARISON_OUTPUT_COLUMNS = [
+    "psf",
+    "quarter_code",
+    "old_interposer_qty",
+    "new_interposer_qty",
     "delta_abs",
     "delta_pct",
     "change_type",
@@ -96,6 +108,32 @@ def _prepare_soic_quarterly_input(df: pd.DataFrame, qty_col_name: str) -> pd.Dat
         .groupby(["psf", "quarter_code"], dropna=False, as_index=False)
         .agg(soic_wafer_qty=("soic_wafer_qty", "sum"))
         .rename(columns={"soic_wafer_qty": qty_col_name})
+    )
+
+    out[qty_col_name] = _to_whole_number_no_decimal(out[qty_col_name]).fillna(0).astype("Int64")
+    return out
+
+
+def _prepare_interposer_quarterly_input(df: pd.DataFrame, qty_col_name: str) -> pd.DataFrame:
+    """Validate and normalize interposer output-month inputs into quarterly shape."""
+
+    missing = find_missing_columns(df.columns, _INTERPOSER_QUARTERLY_MIN_COLUMNS)
+    if missing:
+        raise SchemaValidationError(
+            f"Interposer quarterly comparison input is missing columns: {missing}. "
+            f"Required columns: {_INTERPOSER_QUARTERLY_MIN_COLUMNS}"
+        )
+
+    out = df.loc[:, _INTERPOSER_QUARTERLY_MIN_COLUMNS].copy()
+    out["cowos_out_month"] = pd.to_numeric(out["cowos_out_month"], errors="coerce").astype("Int64")
+    out["quarter_code"] = _month_code_to_quarter_code(out["cowos_out_month"])
+    out["interposer_qty"] = pd.to_numeric(out["interposer_qty"], errors="coerce")
+
+    out = (
+        out.dropna(subset=["quarter_code"])
+        .groupby(["psf", "quarter_code"], dropna=False, as_index=False)
+        .agg(interposer_qty=("interposer_qty", "sum"))
+        .rename(columns={"interposer_qty": qty_col_name})
     )
 
     out[qty_col_name] = _to_whole_number_no_decimal(out[qty_col_name]).fillna(0).astype("Int64")
@@ -229,3 +267,66 @@ def compare_quarterly_soic_wafer(
 
     merged = merged.sort_values(["psf", "quarter_code"], kind="stable").reset_index(drop=True)
     return merged.loc[:, _SOIC_COMPARISON_OUTPUT_COLUMNS]
+
+
+def compare_quarterly_interposer_qty(
+    old_interposer_df: pd.DataFrame,
+    new_interposer_df: pd.DataFrame,
+    threshold: float = 0.05,
+) -> pd.DataFrame:
+    """Compare old vs new interposer quantities by COWOS output quarter.
+
+    Input rows are expected at COWOS output-month level (`cowos_out_month`) and
+    converted to quarterly buckets (`YYYYQQ`) before comparison.
+    """
+
+    old_prepared = _prepare_interposer_quarterly_input(old_interposer_df, "old_interposer_qty")
+    new_prepared = _prepare_interposer_quarterly_input(new_interposer_df, "new_interposer_qty")
+
+    merged = old_prepared.merge(
+        new_prepared,
+        on=["psf", "quarter_code"],
+        how="outer",
+    )
+
+    merged["old_interposer_qty"] = (
+        _to_whole_number_no_decimal(merged["old_interposer_qty"]).fillna(0).astype("Int64")
+    )
+    merged["new_interposer_qty"] = (
+        _to_whole_number_no_decimal(merged["new_interposer_qty"]).fillna(0).astype("Int64")
+    )
+
+    merged["delta_abs"] = merged["new_interposer_qty"] - merged["old_interposer_qty"]
+
+    comparable_mask = merged["old_interposer_qty"] != 0
+    merged["delta_pct"] = np.nan
+    merged.loc[comparable_mask, "delta_pct"] = (
+        merged.loc[comparable_mask, "delta_abs"]
+        / merged.loc[comparable_mask, "old_interposer_qty"]
+    )
+
+    old_zero = merged["old_interposer_qty"] == 0
+    new_zero = merged["new_interposer_qty"] == 0
+
+    merged["change_type"] = np.select(
+        condlist=[
+            old_zero & (~new_zero),
+            (~old_zero) & new_zero,
+            old_zero & new_zero,
+            merged["delta_abs"] > 0,
+            merged["delta_abs"] < 0,
+        ],
+        choicelist=["new", "dropped", "no_change", "increase", "decrease"],
+        default="no_change",
+    )
+
+    merged["flag_gt_5pct"] = False
+    merged.loc[comparable_mask, "flag_gt_5pct"] = (
+        merged.loc[comparable_mask, "delta_pct"].abs() > threshold
+    )
+
+    structural_mask = merged["change_type"].isin(["new", "dropped"])
+    merged.loc[structural_mask, "flag_gt_5pct"] = True
+
+    merged = merged.sort_values(["psf", "quarter_code"], kind="stable").reset_index(drop=True)
+    return merged.loc[:, _INTERPOSER_COMPARISON_OUTPUT_COLUMNS]

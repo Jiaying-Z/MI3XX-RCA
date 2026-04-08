@@ -13,6 +13,7 @@ from .rca_contribution import apply_pure_demand_override, quantify_total_contrib
 from .rca_ct import compare_ct_fields, detect_ct_shift
 from .rca_explain import build_explanation
 from .rca_extract import (
+    CTValueDiscrepancyError,
     extract_case_detail,
     get_flagged_cases,
     resolve_report_pair,
@@ -122,9 +123,24 @@ def _build_conclusion(evidence: dict[str, Any]) -> str:
     secondary = evidence.get("secondary_driver_family")
     shift_from = evidence.get("shift_from_quarter")
     shift_to = evidence.get("shift_to_quarter")
+    case_quarter_basis = str(evidence.get("case_quarter_basis", "demand_quarter"))
 
     if family == "Demand":
         if bool(evidence.get("pure_demand_override_applied", False)):
+            if case_quarter_basis == "soic_output_quarter":
+                return (
+                    "The quarter variance is pure demand-driven. CT fields are unchanged and weekly "
+                    "yield fields are unchanged; small residual differences are treated as round-up artifacts. "
+                    f"SOIC impact is reflected in output quarter "
+                    f"{evidence.get('soic_top_impact_output_quarter')}."
+                )
+            if case_quarter_basis == "cowos_output_quarter":
+                return (
+                    "The quarter variance is pure demand-driven. CT fields are unchanged and weekly "
+                    "yield fields are unchanged; small residual differences are treated as round-up artifacts. "
+                    f"Interposer impact is reflected in output quarter "
+                    f"{evidence.get('cowos_top_impact_output_quarter')}."
+                )
             return (
                 "The quarter variance is pure demand-driven. CT fields are unchanged and weekly "
                 "yield fields are unchanged; small residual differences are treated as round-up artifacts. "
@@ -153,12 +169,102 @@ def _build_conclusion(evidence: dict[str, Any]) -> str:
     )
 
 
+def _build_case_discrepancy_evidence(
+    *,
+    psf: str,
+    quarter_code: int,
+    old_report_name: str,
+    new_report_name: str,
+    message: str,
+    stage_names: list[str],
+) -> dict[str, Any]:
+    """Build deterministic fallback RCA evidence row for case-level data issues."""
+
+    top_stage = stage_names[0] if stage_names else "unknown"
+    evidence: dict[str, Any] = {
+        "report_old": old_report_name,
+        "report_new": new_report_name,
+        "psf": psf,
+        "quarter_code": int(quarter_code),
+        "final_driver_family": "DataIssue",
+        "primary_driver_family": "DataIssue",
+        "primary_driver_stage": top_stage,
+        "secondary_driver_family": None,
+        "secondary_driver_stage": None,
+        "confidence": "Low",
+        "conclusion": message,
+        "explanation": message,
+        "ct_discrepancy_detected": True,
+        "ct_discrepancy_stages": stage_names,
+        "ct_discrepancy_message": message,
+        "ct_rule_triggered": False,
+        "yield_rule_triggered": False,
+        "demand_rule_triggered": False,
+        "timing_shift_detected": False,
+        "shift_direction": "none",
+        "shift_start_week": None,
+        "shift_from_quarter": None,
+        "shift_to_quarter": None,
+        "soic_shift_from_month": None,
+        "soic_shift_to_month": None,
+        "cowos_shift_from_month": None,
+        "cowos_shift_to_month": None,
+        "ct_changed": False,
+        "ct_unchanged_all": False,
+        "yield_unchanged_all": False,
+        "pure_demand_override_applied": False,
+        "changed_ct_fields": [],
+        "changed_ct_stages": [],
+        "changed_yield_fields": [],
+        "changed_yield_weeks": [],
+        "demand_contribution_soic_qty": 0.0,
+        "demand_contribution_interposer_qty": 0.0,
+        "yield_contribution_soic_qty": 0.0,
+        "yield_contribution_interposer_qty": 0.0,
+        "ct_shift_soic_qty": 0.0,
+        "ct_shift_interposer_qty": 0.0,
+        "ct_impacts_soic": False,
+        "ct_impacts_interposer": False,
+        "ct_shift_weeks_soic": 0.0,
+        "ct_shift_weeks_interposer": 0.0,
+        "case_quarter_basis": "unknown",
+        "case_quarter_field": "unknown",
+        "old_current_row_count": 0,
+        "new_current_row_count": 0,
+        "soic_top_impact_output_quarter": None,
+        "cowos_top_impact_output_quarter": None,
+        "ct_stage_snapshot_json": _serialize_json([]),
+        "ct_sim_rows_sample_json": _serialize_json([]),
+        "ct_soic_month_table_json": _serialize_json([]),
+        "ct_cowos_month_table_json": _serialize_json([]),
+        "ct_soic_quarter_table_json": _serialize_json([]),
+        "ct_cowos_quarter_table_json": _serialize_json([]),
+        "ct_formula_trace_json": _serialize_json([message]),
+        "ct_stage_delta_weeks_json": _serialize_json({}),
+        "old_soic_out_month_distribution": _serialize_distribution({}),
+        "new_soic_out_month_distribution": _serialize_distribution({}),
+        "old_cowos_out_month_distribution": _serialize_distribution({}),
+        "new_cowos_out_month_distribution": _serialize_distribution({}),
+        "soic_output_month_delta_map": _serialize_distribution({}),
+        "cowos_output_month_delta_map": _serialize_distribution({}),
+        "soic_output_quarter_delta_map": _serialize_distribution({}),
+        "cowos_output_quarter_delta_map": _serialize_distribution({}),
+        "demand_soic_output_month_impact_map": _serialize_distribution({}),
+        "demand_cowos_output_month_impact_map": _serialize_distribution({}),
+        "demand_soic_output_quarter_impact_map": _serialize_distribution({}),
+        "demand_cowos_output_quarter_impact_map": _serialize_distribution({}),
+        "events_json": _serialize_json([]),
+    }
+    return evidence
+
+
 def run_rca_for_case(
     detail_df: pd.DataFrame,
     comparison_row: pd.Series,
     old_report_name: str,
     new_report_name: str,
     config: RCAConfig,
+    case_quarter_basis: str = "demand_quarter",
 ) -> RCAResult:
     """Run deterministic rule-based RCA for one flagged case."""
 
@@ -171,6 +277,7 @@ def run_rca_for_case(
         new_report_name=new_report_name,
         psf=psf,
         quarter_code=quarter_code,
+        case_quarter_basis=case_quarter_basis,
     )
 
     signals = compute_all_signals(case_data["old_metrics"], case_data["new_metrics"], config=config)
@@ -251,6 +358,10 @@ def run_rca_for_case(
     evidence["demand_alignment_gap_soic"] = demand_rule.get("demand_alignment_gap_soic")
     evidence["demand_alignment_gap_interposer"] = demand_rule.get("demand_alignment_gap_interposer")
     evidence["detected_families"] = classification.get("detected_families", [])
+    evidence["case_quarter_basis"] = case_data.get("case_quarter_basis", case_quarter_basis)
+    evidence["case_quarter_field"] = case_data.get("case_quarter_field", "quarter_code")
+    evidence["old_current_row_count"] = int(case_data.get("old_current_row_count", len(case_data["old_current"])))
+    evidence["new_current_row_count"] = int(case_data.get("new_current_row_count", len(case_data["new_current"])))
 
     evidence["old_soic_out_month_distribution"] = _serialize_distribution(
         case_data["old_soic_out_month_distribution"]
@@ -331,6 +442,7 @@ def run_rca_tables_for_all_flagged_cases(
     old_report_name: str | None = None,
     new_report_name: str | None = None,
     config: RCAConfig | None = None,
+    case_quarter_basis: str = "demand_quarter",
 ) -> dict[str, pd.DataFrame]:
     """Run RCA and return summary/event/contribution/evidence tables."""
 
@@ -345,60 +457,77 @@ def run_rca_tables_for_all_flagged_cases(
     evidence_rows: list[dict[str, Any]] = []
 
     for _, case_row in cases.iterrows():
-        result = run_rca_for_case(
-            detail_df=detail_df,
-            comparison_row=case_row,
-            old_report_name=resolved_old,
-            new_report_name=resolved_new,
-            config=cfg,
-        )
-        evidence = result.evidence
+        psf = str(case_row.get("psf"))
+        quarter_code = int(case_row.get("quarter_code"))
+        case_events: list[dict[str, Any]] = []
+
+        try:
+            result = run_rca_for_case(
+                detail_df=detail_df,
+                comparison_row=case_row,
+                old_report_name=resolved_old,
+                new_report_name=resolved_new,
+                config=cfg,
+                case_quarter_basis=case_quarter_basis,
+            )
+            evidence = result.evidence
+            case_events = result.events or []
+        except CTValueDiscrepancyError as exc:
+            evidence = _build_case_discrepancy_evidence(
+                psf=psf,
+                quarter_code=quarter_code,
+                old_report_name=resolved_old,
+                new_report_name=resolved_new,
+                message=exc.user_message,
+                stage_names=list(exc.stages),
+            )
+
         evidence_rows.append(evidence)
         summary_rows.append(
             {
-                "report_old": evidence["report_old"],
-                "report_new": evidence["report_new"],
-                "psf": evidence["psf"],
-                "quarter_code": evidence["quarter_code"],
-                "final_driver_family": evidence["final_driver_family"],
-                "primary_driver_family": evidence["primary_driver_family"],
-                "primary_driver_stage": evidence["primary_driver_stage"],
-                "secondary_driver_family": evidence["secondary_driver_family"],
-                "secondary_driver_stage": evidence["secondary_driver_stage"],
-                "conclusion": evidence["conclusion"],
+                "report_old": evidence.get("report_old"),
+                "report_new": evidence.get("report_new"),
+                "psf": evidence.get("psf"),
+                "quarter_code": evidence.get("quarter_code"),
+                "final_driver_family": evidence.get("final_driver_family"),
+                "primary_driver_family": evidence.get("primary_driver_family"),
+                "primary_driver_stage": evidence.get("primary_driver_stage"),
+                "secondary_driver_family": evidence.get("secondary_driver_family"),
+                "secondary_driver_stage": evidence.get("secondary_driver_stage"),
+                "conclusion": evidence.get("conclusion"),
             }
         )
         contribution_rows.append(
             {
-                "psf": evidence["psf"],
-                "quarter_code": evidence["quarter_code"],
-                "demand_contribution_soic_qty": evidence["demand_contribution_soic_qty"],
-                "demand_contribution_interposer_qty": evidence["demand_contribution_interposer_qty"],
-                "yield_contribution_soic_qty": evidence["yield_contribution_soic_qty"],
-                "yield_contribution_interposer_qty": evidence["yield_contribution_interposer_qty"],
-                "ct_shift_soic_qty": evidence["ct_shift_soic_qty"],
-                "ct_shift_interposer_qty": evidence["ct_shift_interposer_qty"],
-                "shift_start_week": evidence["shift_start_week"],
-                "soic_shift_from_month": evidence["soic_shift_from_month"],
-                "soic_shift_to_month": evidence["soic_shift_to_month"],
-                "cowos_shift_from_month": evidence["cowos_shift_from_month"],
-                "cowos_shift_to_month": evidence["cowos_shift_to_month"],
-                "shift_from_quarter": evidence["shift_from_quarter"],
-                "shift_to_quarter": evidence["shift_to_quarter"],
-                "shift_direction": evidence["shift_direction"],
-                "demand_soic_output_month_impact_map": evidence["demand_soic_output_month_impact_map"],
-                "demand_cowos_output_month_impact_map": evidence["demand_cowos_output_month_impact_map"],
-                "demand_soic_output_quarter_impact_map": evidence["demand_soic_output_quarter_impact_map"],
-                "demand_cowos_output_quarter_impact_map": evidence["demand_cowos_output_quarter_impact_map"],
-                "soic_top_impact_output_quarter": evidence["soic_top_impact_output_quarter"],
-                "cowos_top_impact_output_quarter": evidence["cowos_top_impact_output_quarter"],
+                "psf": evidence.get("psf"),
+                "quarter_code": evidence.get("quarter_code"),
+                "demand_contribution_soic_qty": evidence.get("demand_contribution_soic_qty"),
+                "demand_contribution_interposer_qty": evidence.get("demand_contribution_interposer_qty"),
+                "yield_contribution_soic_qty": evidence.get("yield_contribution_soic_qty"),
+                "yield_contribution_interposer_qty": evidence.get("yield_contribution_interposer_qty"),
+                "ct_shift_soic_qty": evidence.get("ct_shift_soic_qty"),
+                "ct_shift_interposer_qty": evidence.get("ct_shift_interposer_qty"),
+                "shift_start_week": evidence.get("shift_start_week"),
+                "soic_shift_from_month": evidence.get("soic_shift_from_month"),
+                "soic_shift_to_month": evidence.get("soic_shift_to_month"),
+                "cowos_shift_from_month": evidence.get("cowos_shift_from_month"),
+                "cowos_shift_to_month": evidence.get("cowos_shift_to_month"),
+                "shift_from_quarter": evidence.get("shift_from_quarter"),
+                "shift_to_quarter": evidence.get("shift_to_quarter"),
+                "shift_direction": evidence.get("shift_direction"),
+                "demand_soic_output_month_impact_map": evidence.get("demand_soic_output_month_impact_map"),
+                "demand_cowos_output_month_impact_map": evidence.get("demand_cowos_output_month_impact_map"),
+                "demand_soic_output_quarter_impact_map": evidence.get("demand_soic_output_quarter_impact_map"),
+                "demand_cowos_output_quarter_impact_map": evidence.get("demand_cowos_output_quarter_impact_map"),
+                "soic_top_impact_output_quarter": evidence.get("soic_top_impact_output_quarter"),
+                "cowos_top_impact_output_quarter": evidence.get("cowos_top_impact_output_quarter"),
             }
         )
-        for event in result.events or []:
+        for event in case_events:
             event_rows.append(
                 {
-                    "psf": evidence["psf"],
-                    "quarter_code": evidence["quarter_code"],
+                    "psf": evidence.get("psf"),
+                    "quarter_code": evidence.get("quarter_code"),
                     **event,
                 }
             )
@@ -417,6 +546,7 @@ def run_rca_for_all_flagged_cases(
     old_report_name: str | None = None,
     new_report_name: str | None = None,
     config: RCAConfig | None = None,
+    case_quarter_basis: str = "demand_quarter",
 ) -> pd.DataFrame:
     """Run RCA and return the evidence table (compatibility entrypoint)."""
 
@@ -426,6 +556,7 @@ def run_rca_for_all_flagged_cases(
         old_report_name=old_report_name,
         new_report_name=new_report_name,
         config=config,
+        case_quarter_basis=case_quarter_basis,
     )
     out = tables["evidence"]
     if out.empty:
@@ -453,6 +584,9 @@ def run_rca_for_all_flagged_cases(
         "cowos_egu_delta_pct",
         "changed_ct_fields",
         "ct_changed_stages",
+        "ct_discrepancy_detected",
+        "ct_discrepancy_stages",
+        "ct_discrepancy_message",
         "ct_stage_delta_weeks_json",
         "ct_impacts_soic",
         "ct_impacts_interposer",

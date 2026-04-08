@@ -76,11 +76,36 @@ _WEIGHTED_METRIC_FIELDS: tuple[str, ...] = (
     "yield_cow",
     "yield_interposer_bump",
     "yield_soic_aggregated",
+)
+
+_CT_METRIC_FIELDS: tuple[str, ...] = (
     "ct_board_weeks",
     "ct_tmp_weeks",
     "ct_cowos_weeks",
     "ct_cps_ubump_weeks",
 )
+
+_CT_STAGE_NAME_BY_FIELD: dict[str, str] = {
+    "ct_board_weeks": "Board",
+    "ct_tmp_weeks": "TMP",
+    "ct_cowos_weeks": "CoWoS",
+    "ct_cps_ubump_weeks": "CPS_Ubump",
+}
+
+_CT_VALUE_EPS = 1e-9
+
+
+class CTValueDiscrepancyError(SchemaValidationError):
+    """Raised when CT is not fixed for a PSF within one report snapshot."""
+
+    def __init__(self, *, psf: str, report_name: str, stages: list[str]) -> None:
+        stage_text = ", ".join(stages)
+        message = f"ct value discrepancy in {stage_text} stage"
+        super().__init__(f"{message} (psf={psf}, report={report_name})")
+        self.psf = str(psf)
+        self.report_name = str(report_name)
+        self.stages = list(stages)
+        self.user_message = message
 
 
 def validate_rca_inputs(detail_df: pd.DataFrame, comparison_df: pd.DataFrame) -> None:
@@ -187,11 +212,71 @@ def _weighted_mean(values: pd.Series, weights: pd.Series) -> float:
     return float(pair["v"].mean())
 
 
-def aggregate_slice_metrics(df: pd.DataFrame) -> dict[str, float]:
+def _normalize_ct_value(value: float) -> float:
+    """Normalize floating CT value to avoid tiny binary noise."""
+
+    v = float(value)
+    if abs(v) < _CT_VALUE_EPS:
+        return 0.0
+
+    nearest_int = round(v)
+    if abs(v - float(nearest_int)) < _CT_VALUE_EPS:
+        return float(nearest_int)
+
+    return float(round(v, 9))
+
+
+def _extract_snapshot_ct_metrics(
+    report_psf_df: pd.DataFrame,
+    *,
+    psf: str,
+    report_name: str,
+) -> dict[str, float]:
+    """Extract strict-unique snapshot CT metrics for one (psf, report)."""
+
+    metrics = {field: float("nan") for field in _CT_METRIC_FIELDS}
+    discrepant_stages: list[str] = []
+
+    for field in _CT_METRIC_FIELDS:
+        if field not in report_psf_df.columns:
+            continue
+
+        values = pd.to_numeric(report_psf_df[field], errors="coerce").dropna()
+        if values.empty:
+            continue
+
+        normalized_values = values.map(_normalize_ct_value)
+        uniques = sorted(set(float(x) for x in normalized_values.tolist()))
+
+        if len(uniques) > 1:
+            discrepant_stages.append(_CT_STAGE_NAME_BY_FIELD.get(field, field))
+            continue
+
+        metrics[field] = float(uniques[0])
+
+    if discrepant_stages:
+        raise CTValueDiscrepancyError(
+            psf=str(psf),
+            report_name=str(report_name),
+            stages=sorted(discrepant_stages),
+        )
+
+    return metrics
+
+
+def aggregate_slice_metrics(
+    df: pd.DataFrame,
+    *,
+    ct_snapshot_metrics: dict[str, float] | None = None,
+) -> dict[str, float]:
     """Aggregate one case slice into RCA metrics."""
 
     if df.empty:
-        return {field: float("nan") for field in _SUM_METRIC_FIELDS + _WEIGHTED_METRIC_FIELDS}
+        metrics = {field: float("nan") for field in _SUM_METRIC_FIELDS + _WEIGHTED_METRIC_FIELDS + _CT_METRIC_FIELDS}
+        if ct_snapshot_metrics:
+            for field in _CT_METRIC_FIELDS:
+                metrics[field] = float(ct_snapshot_metrics.get(field, float("nan")))
+        return metrics
 
     metrics: dict[str, float] = {}
     for field in _SUM_METRIC_FIELDS:
@@ -200,6 +285,13 @@ def aggregate_slice_metrics(df: pd.DataFrame) -> dict[str, float]:
     weight_series = pd.to_numeric(df.get("product_demand"), errors="coerce")
     for field in _WEIGHTED_METRIC_FIELDS:
         metrics[field] = _weighted_mean(df.get(field), weight_series)
+
+    if ct_snapshot_metrics:
+        for field in _CT_METRIC_FIELDS:
+            metrics[field] = float(ct_snapshot_metrics.get(field, float("nan")))
+    else:
+        for field in _CT_METRIC_FIELDS:
+            metrics[field] = _weighted_mean(df.get(field), weight_series)
 
     return metrics
 
@@ -236,8 +328,15 @@ def extract_case_detail(
     new_report_name: str,
     psf: str,
     quarter_code: int,
+    case_quarter_basis: str = "demand_quarter",
 ) -> dict[str, Any]:
-    """Extract report slices for one RCA case across adjacent quarters."""
+    """Extract report slices for one RCA case across adjacent quarters.
+
+    case_quarter_basis:
+    - demand_quarter: use canonical quarter_code.
+    - soic_output_quarter: derive quarter from soic_out_month (YYYYMM -> YYYYQQ).
+    - cowos_output_quarter: derive quarter from cowos_out_month (YYYYMM -> YYYYQQ).
+    """
 
     q = int(quarter_code)
     prev_q = shift_quarter_code(q, -1)
@@ -245,11 +344,39 @@ def extract_case_detail(
 
     base = detail_df.copy()
     base["quarter_code"] = pd.to_numeric(base["quarter_code"], errors="coerce").astype("Int64")
+    base["soic_out_month"] = pd.to_numeric(base.get("soic_out_month"), errors="coerce").astype("Int64")
+    base["cowos_out_month"] = pd.to_numeric(base.get("cowos_out_month"), errors="coerce").astype("Int64")
+    base["soic_output_quarter"] = (
+        (base["soic_out_month"] // 100) * 100 + ((base["soic_out_month"] % 100 - 1) // 3 + 1)
+    ).astype("Int64")
+    base["cowos_output_quarter"] = (
+        (base["cowos_out_month"] // 100) * 100 + ((base["cowos_out_month"] % 100 - 1) // 3 + 1)
+    ).astype("Int64")
 
     case_base = base[base["psf"].astype("string") == str(psf)]
+    old_report_all = case_base[case_base["report_name"] == old_report_name].copy()
+    new_report_all = case_base[case_base["report_name"] == new_report_name].copy()
+
+    old_ct_snapshot = _extract_snapshot_ct_metrics(
+        old_report_all,
+        psf=str(psf),
+        report_name=str(old_report_name),
+    )
+    new_ct_snapshot = _extract_snapshot_ct_metrics(
+        new_report_all,
+        psf=str(psf),
+        report_name=str(new_report_name),
+    )
+
+    if case_quarter_basis == "soic_output_quarter":
+        quarter_field = "soic_output_quarter"
+    elif case_quarter_basis == "cowos_output_quarter":
+        quarter_field = "cowos_output_quarter"
+    else:
+        quarter_field = "quarter_code"
 
     def _slice(report: str, quarter: int) -> pd.DataFrame:
-        return case_base[(case_base["report_name"] == report) & (case_base["quarter_code"] == quarter)].copy()
+        return case_base[(case_base["report_name"] == report) & (case_base[quarter_field] == quarter)].copy()
 
     old_current = _slice(old_report_name, q)
     new_current = _slice(new_report_name, q)
@@ -269,12 +396,16 @@ def extract_case_detail(
         "new_prev": new_prev,
         "old_next": old_next,
         "new_next": new_next,
-        "old_metrics": aggregate_slice_metrics(old_current),
-        "new_metrics": aggregate_slice_metrics(new_current),
-        "old_prev_metrics": aggregate_slice_metrics(old_prev),
-        "new_prev_metrics": aggregate_slice_metrics(new_prev),
-        "old_next_metrics": aggregate_slice_metrics(old_next),
-        "new_next_metrics": aggregate_slice_metrics(new_next),
+        "old_metrics": aggregate_slice_metrics(old_current, ct_snapshot_metrics=old_ct_snapshot),
+        "new_metrics": aggregate_slice_metrics(new_current, ct_snapshot_metrics=new_ct_snapshot),
+        "old_prev_metrics": aggregate_slice_metrics(old_prev, ct_snapshot_metrics=old_ct_snapshot),
+        "new_prev_metrics": aggregate_slice_metrics(new_prev, ct_snapshot_metrics=new_ct_snapshot),
+        "old_next_metrics": aggregate_slice_metrics(old_next, ct_snapshot_metrics=old_ct_snapshot),
+        "new_next_metrics": aggregate_slice_metrics(new_next, ct_snapshot_metrics=new_ct_snapshot),
+        "case_quarter_basis": case_quarter_basis,
+        "case_quarter_field": quarter_field,
+        "old_current_row_count": int(len(old_current)),
+        "new_current_row_count": int(len(new_current)),
         "old_soic_out_month_distribution": build_month_distribution(old_current, "soic_out_month", "soic_wafer_qty"),
         "new_soic_out_month_distribution": build_month_distribution(new_current, "soic_out_month", "soic_wafer_qty"),
         "old_cowos_out_month_distribution": build_month_distribution(old_current, "cowos_out_month", "interposer_qty"),

@@ -170,6 +170,95 @@ class TestRCAEngine(unittest.TestCase):
         self.assertNotIn("yield_score", out.columns)
         self.assertNotIn("ct_score", out.columns)
 
+    def test_cowos_output_quarter_basis_slice(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row("old_report", "P1C", 202601, 20260101, 100.0, 10.0, 5.0, 202607, 202604),
+                self._row("new_report", "P1C", 202601, 20260101, 120.0, 12.0, 6.0, 202607, 202604),
+            ]
+        )
+        comparison_df = self._comparison("P1C", 202602, 5.0, 6.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+            case_quarter_basis="cowos_output_quarter",
+        )
+
+        self.assertEqual(len(out), 1)
+        row = out.iloc[0]
+        self.assertEqual(str(row["case_quarter_basis"]), "cowos_output_quarter")
+        self.assertEqual(str(row["case_quarter_field"]), "cowos_output_quarter")
+        self.assertGreaterEqual(int(row["old_current_row_count"]), 1)
+        self.assertGreaterEqual(int(row["new_current_row_count"]), 1)
+
+    def test_cowos_explanation_is_cowos_focused(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row("old_report", "P1CX", 202601, 20260101, 100.0, 10.0, 5.0, 202607, 202604),
+                self._row("new_report", "P1CX", 202601, 20260101, 110.0, 11.0, 5.5, 202607, 202604),
+            ]
+        )
+        comparison_df = self._comparison("P1CX", 202602, 5.0, 5.5)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+            case_quarter_basis="cowos_output_quarter",
+        )
+
+        row = out.iloc[0]
+        explanation = str(row["explanation"])
+        conclusion = str(row["conclusion"])
+
+        self.assertIn("Contribution (Interposer)", explanation)
+        self.assertNotIn("Contribution (SOIC)", explanation)
+        self.assertNotIn("Top impacted output quarter", explanation)
+        self.assertNotIn("CT simulation formulas", explanation)
+        self.assertIn("Demand impact by COWOS output month", explanation)
+        self.assertIn("Demand impact by COWOS output quarter", explanation)
+        self.assertNotIn("Demand impact by SOIC output month", explanation)
+        self.assertNotIn("Demand impact by SOIC output quarter", explanation)
+        self.assertNotIn("SOIC impact is reflected", conclusion)
+
+    def test_soic_explanation_is_soic_focused(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row("old_report", "P1SX", 202601, 20260101, 100.0, 10.0, 5.0, 202604, 202607),
+                self._row("new_report", "P1SX", 202601, 20260101, 110.0, 11.0, 5.5, 202604, 202607),
+            ]
+        )
+        comparison_df = self._comparison("P1SX", 202602, 10.0, 11.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+            case_quarter_basis="soic_output_quarter",
+        )
+
+        row = out.iloc[0]
+        explanation = str(row["explanation"])
+        conclusion = str(row["conclusion"])
+
+        self.assertIn("Contribution (SOIC)", explanation)
+        self.assertNotIn("Contribution (Interposer)", explanation)
+        self.assertNotIn("Top impacted output quarter", explanation)
+        self.assertNotIn("CT simulation formulas", explanation)
+        self.assertIn("Demand impact by SOIC output month", explanation)
+        self.assertIn("Demand impact by SOIC output quarter", explanation)
+        self.assertNotIn("Demand impact by COWOS output month", explanation)
+        self.assertNotIn("Demand impact by COWOS output quarter", explanation)
+        self.assertNotIn("and Interposer impact in output quarter", conclusion)
+
     def test_pure_demand_override_sets_residual_to_zero(self) -> None:
         detail_df = pd.DataFrame(
             [
@@ -233,6 +322,223 @@ class TestRCAEngine(unittest.TestCase):
         self.assertFalse(bool(row["ct_rule_triggered"]))
         self.assertFalse(bool(row["timing_shift_detected"]))
         self.assertNotEqual(str(row["final_driver_family"]), "CycleTime")
+
+    def test_ct_float_noise_is_not_treated_as_ct_change(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row(
+                    "old_report",
+                    "P2N",
+                    202603,
+                    20260301,
+                    100.0,
+                    10.0,
+                    5.0,
+                    202607,
+                    202607,
+                    ct_cowos_weeks=6.000000000000001,
+                ),
+                self._row(
+                    "new_report",
+                    "P2N",
+                    202603,
+                    20260301,
+                    100.0,
+                    10.0,
+                    5.0,
+                    202607,
+                    202607,
+                    ct_cowos_weeks=6.0,
+                ),
+            ]
+        )
+        comparison_df = self._comparison("P2N", 202603, 100.0, 100.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+        )
+
+        row = out.iloc[0]
+        self.assertFalse(bool(row["ct_rule_triggered"]))
+        self.assertFalse(bool(row["timing_shift_detected"]))
+        stage_snapshot = json.loads(str(row["ct_stage_snapshot_json"]))
+        cowos_row = [x for x in stage_snapshot if str(x.get("stage")) == "CoWoS"][0]
+        self.assertEqual(float(cowos_row.get("old_ct_weeks", float("nan"))), 6.0)
+        self.assertEqual(float(cowos_row.get("new_ct_weeks", float("nan"))), 6.0)
+        self.assertEqual(float(cowos_row.get("delta_weeks", float("nan"))), 0.0)
+
+    def test_ct_discrepancy_skips_case_only_with_clear_message(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row(
+                    "old_report",
+                    "P2D",
+                    202603,
+                    20260301,
+                    100.0,
+                    10.0,
+                    5.0,
+                    202607,
+                    202607,
+                    ct_cowos_weeks=6.0,
+                ),
+                self._row(
+                    "old_report",
+                    "P2D",
+                    202603,
+                    20260302,
+                    100.0,
+                    10.0,
+                    5.0,
+                    202607,
+                    202607,
+                    ct_cowos_weeks=7.0,
+                ),
+                self._row(
+                    "new_report",
+                    "P2D",
+                    202603,
+                    20260301,
+                    100.0,
+                    10.0,
+                    5.0,
+                    202607,
+                    202607,
+                    ct_cowos_weeks=6.0,
+                ),
+            ]
+        )
+        comparison_df = self._comparison("P2D", 202603, 100.0, 100.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+        )
+
+        self.assertEqual(len(out), 1)
+        row = out.iloc[0]
+        self.assertEqual(str(row["final_driver_family"]), "DataIssue")
+        self.assertTrue(bool(row["ct_discrepancy_detected"]))
+        self.assertIn("ct value discrepancy in CoWoS stage", str(row["conclusion"]))
+        self.assertEqual(float(row["ct_shift_soic_qty"]), 0.0)
+        self.assertEqual(float(row["ct_shift_interposer_qty"]), 0.0)
+
+    def test_cowos_sim_identity_when_no_ct_change(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row(
+                    "old_report",
+                    "P2C",
+                    202602,
+                    20260210,
+                    100.0,
+                    10.0,
+                    5.0,
+                    202604,
+                    202604,
+                    cowos_out_week="2026-04-30",
+                    cowos_out_date="2026-04-30",
+                    ct_board_weeks=1.0,
+                    ct_tmp_weeks=1.0,
+                    ct_cowos_weeks=6.0,
+                    ct_cps_ubump_weeks=2.0,
+                ),
+                self._row(
+                    "new_report",
+                    "P2C",
+                    202602,
+                    20260210,
+                    120.0,
+                    12.0,
+                    6.0,
+                    202604,
+                    202604,
+                    cowos_out_week="2026-04-30",
+                    cowos_out_date="2026-04-30",
+                    ct_board_weeks=1.0,
+                    ct_tmp_weeks=1.0,
+                    ct_cowos_weeks=6.0,
+                    ct_cps_ubump_weeks=2.0,
+                ),
+            ]
+        )
+        comparison_df = self._comparison("P2C", 202602, 100.0, 120.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+        )
+
+        row = out.iloc[0]
+        self.assertFalse(bool(row["ct_rule_triggered"]))
+        cowos_month_table = json.loads(str(row["ct_cowos_month_table_json"]))
+        self.assertTrue(isinstance(cowos_month_table, list))
+        self.assertTrue(len(cowos_month_table) > 0)
+        for item in cowos_month_table:
+            self.assertAlmostEqual(
+                float(item.get("new_actual_qty", 0.0)),
+                float(item.get("new_sim_no_ct_qty", 0.0)),
+                places=9,
+            )
+            self.assertAlmostEqual(float(item.get("ct_driven_qty", 0.0)), 0.0, places=9)
+
+    def test_formula_trace_uses_direct_cowos_week_shift_text(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row(
+                    "old_report",
+                    "P2W",
+                    202602,
+                    20260210,
+                    100.0,
+                    10.0,
+                    5.0,
+                    202604,
+                    202604,
+                    cowos_out_week="2026-04-30",
+                    cowos_out_date="2026-04-30",
+                    ct_board_weeks=1.0,
+                ),
+                self._row(
+                    "new_report",
+                    "P2W",
+                    202602,
+                    20260210,
+                    120.0,
+                    12.0,
+                    6.0,
+                    202605,
+                    202605,
+                    cowos_out_week="2026-05-07",
+                    cowos_out_date="2026-05-07",
+                    ct_board_weeks=2.0,
+                ),
+            ]
+        )
+        comparison_df = self._comparison("P2W", 202602, 100.0, 120.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+        )
+        row = out.iloc[0]
+        formula_trace = json.loads(str(row["ct_formula_trace_json"]))
+        text = " ".join(str(x) for x in formula_trace)
+        self.assertIn("sim_cowos_out_week = cowos_out_week", text)
+        self.assertNotIn("interposer path keeps Sunday-normalized", text)
 
     def test_yield_tmp_decomposition_detected(self) -> None:
         detail_df = pd.DataFrame(

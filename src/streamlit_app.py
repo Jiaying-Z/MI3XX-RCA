@@ -14,7 +14,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from .compare import compare_quarterly_soic_wafer
+from .compare import compare_quarterly_interposer_qty, compare_quarterly_soic_wafer
 from .config import DEFAULT_DELTA_THRESHOLD, REQUIRED_PHASE1_COLUMNS
 from .pipeline import Phase1PipelineResult, run_phase1_pipeline
 from .rca_config import RCAConfig
@@ -391,7 +391,11 @@ def _payload_to_df(value: Any) -> pd.DataFrame:
     return pd.DataFrame()
 
 
-def _render_ct_simulation_detail(case_row: pd.Series) -> None:
+def _render_ct_simulation_detail(
+    case_row: pd.Series,
+    key_prefix: str = "rca",
+    focus_mode: str = "all",
+) -> None:
     """Render detailed CT simulation tables for one selected RCA case."""
 
     st.markdown("**CT Simulation Detail**")
@@ -402,40 +406,57 @@ def _render_ct_simulation_detail(case_row: pd.Series) -> None:
     else:
         st.info("No CT simulation stage snapshot for this case.")
 
-    c1, c2 = st.columns(2)
-    with c1:
+    soic_month_df = _payload_to_df(case_row.get("ct_soic_month_table_json"))
+    cowos_month_df = _payload_to_df(case_row.get("ct_cowos_month_table_json"))
+    soic_quarter_df = _payload_to_df(case_row.get("ct_soic_quarter_table_json"))
+    cowos_quarter_df = _payload_to_df(case_row.get("ct_cowos_quarter_table_json"))
+
+    if focus_mode == "soic":
         st.markdown("SOIC Output-Month Simulation")
-        soic_month_df = _payload_to_df(case_row.get("ct_soic_month_table_json"))
         st.dataframe(soic_month_df, use_container_width=True)
-    with c2:
-        st.markdown("COWOS Output-Month Simulation")
-        cowos_month_df = _payload_to_df(case_row.get("ct_cowos_month_table_json"))
-        st.dataframe(cowos_month_df, use_container_width=True)
-
-    q1, q2 = st.columns(2)
-    with q1:
         st.markdown("SOIC Output-Quarter Rollup")
-        soic_quarter_df = _payload_to_df(case_row.get("ct_soic_quarter_table_json"))
         st.dataframe(soic_quarter_df, use_container_width=True)
-    with q2:
+    elif focus_mode == "cowos":
+        st.markdown("COWOS Output-Month Simulation")
+        st.dataframe(cowos_month_df, use_container_width=True)
         st.markdown("COWOS Output-Quarter Rollup")
-        cowos_quarter_df = _payload_to_df(case_row.get("ct_cowos_quarter_table_json"))
         st.dataframe(cowos_quarter_df, use_container_width=True)
+    else:
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("SOIC Output-Month Simulation")
+            st.dataframe(soic_month_df, use_container_width=True)
+        with c2:
+            st.markdown("COWOS Output-Month Simulation")
+            st.dataframe(cowos_month_df, use_container_width=True)
 
-    if st.checkbox("Show row-level CT simulation sample", value=False, key="show_ct_row_sample"):
+        q1, q2 = st.columns(2)
+        with q1:
+            st.markdown("SOIC Output-Quarter Rollup")
+            st.dataframe(soic_quarter_df, use_container_width=True)
+        with q2:
+            st.markdown("COWOS Output-Quarter Rollup")
+            st.dataframe(cowos_quarter_df, use_container_width=True)
+
+    if st.checkbox(
+        "Show row-level CT simulation sample",
+        value=False,
+        key=f"show_ct_row_sample_{key_prefix}",
+    ):
         row_sample_df = _payload_to_df(case_row.get("ct_sim_rows_sample_json"))
         if row_sample_df.empty:
             st.info("No row-level simulation sample available.")
         else:
             st.dataframe(row_sample_df, use_container_width=True)
 
-    st.markdown("Calculation Logic")
-    formula_payload = _parse_json_payload(case_row.get("ct_formula_trace_json"), [])
-    if isinstance(formula_payload, list) and formula_payload:
-        for line in formula_payload:
-            st.write(f"- {line}")
-    else:
-        st.info("No CT formula trace available.")
+    if focus_mode == "all":
+        st.markdown("Calculation Logic")
+        formula_payload = _parse_json_payload(case_row.get("ct_formula_trace_json"), [])
+        if isinstance(formula_payload, list) and formula_payload:
+            for line in formula_payload:
+                st.write(f"- {line}")
+        else:
+            st.info("No CT formula trace available.")
 
     if not stage_df.empty:
         st.download_button(
@@ -443,23 +464,23 @@ def _render_ct_simulation_detail(case_row: pd.Series) -> None:
             data=_df_to_csv_bytes(stage_df),
             file_name=f"ct_stage_snapshot_{case_row.get('psf', 'case')}_{case_row.get('quarter_code', 'q')}.csv",
             mime="text/csv",
-            key="download_ct_stage_snapshot",
+            key=f"download_ct_stage_snapshot_{key_prefix}",
         )
-    if not soic_month_df.empty:
+    if (focus_mode in {"all", "soic"}) and (not soic_month_df.empty):
         st.download_button(
             "Download SOIC CT month simulation CSV",
             data=_df_to_csv_bytes(soic_month_df),
             file_name=f"ct_soic_month_{case_row.get('psf', 'case')}_{case_row.get('quarter_code', 'q')}.csv",
             mime="text/csv",
-            key="download_ct_soic_month",
+            key=f"download_ct_soic_month_{key_prefix}",
         )
-    if not cowos_month_df.empty:
+    if (focus_mode in {"all", "cowos"}) and (not cowos_month_df.empty):
         st.download_button(
             "Download COWOS CT month simulation CSV",
             data=_df_to_csv_bytes(cowos_month_df),
             file_name=f"ct_cowos_month_{case_row.get('psf', 'case')}_{case_row.get('quarter_code', 'q')}.csv",
             mime="text/csv",
-            key="download_ct_cowos_month",
+            key=f"download_ct_cowos_month_{key_prefix}",
         )
 
 
@@ -581,6 +602,248 @@ def _build_soic_quarter_comparison_for_ui(result: Phase1PipelineResult) -> pd.Da
     )
 
 
+def _build_cowos_quarter_comparison_for_ui(result: Phase1PipelineResult) -> pd.DataFrame:
+    """Build COWOS/interposer output-quarter comparison table for RCA trigger."""
+
+    run_meta = st.session_state.get("phase1_run_meta", {})
+    old_report_name_hint = str(run_meta.get("old_report_name", "old_report"))
+    new_report_name_hint = str(run_meta.get("new_report_name", "new_report"))
+    threshold = float(run_meta.get("threshold", DEFAULT_DELTA_THRESHOLD))
+
+    old_report_name, new_report_name = _resolve_report_names(
+        result.cowos_grouped,
+        old_report_name_hint=old_report_name_hint,
+        new_report_name_hint=new_report_name_hint,
+    )
+
+    old_cowos = result.cowos_grouped.loc[
+        result.cowos_grouped["report_name"] == old_report_name,
+        ["psf", "cowos_out_month", "interposer_qty"],
+    ]
+    new_cowos = result.cowos_grouped.loc[
+        result.cowos_grouped["report_name"] == new_report_name,
+        ["psf", "cowos_out_month", "interposer_qty"],
+    ]
+    return compare_quarterly_interposer_qty(
+        old_interposer_df=old_cowos,
+        new_interposer_df=new_cowos,
+        threshold=threshold,
+    )
+
+
+def _build_rca_trigger_comparison_from_soic(result: Phase1PipelineResult) -> pd.DataFrame:
+    """Build RCA-compatible case table using SOIC-quarter comparison flags.
+
+    RCA internals currently validate a demand-style comparison schema. This
+    adapter preserves that interface while switching trigger cases to SOIC
+    wafer quarterly deltas.
+    """
+
+    soic_cmp = _build_soic_quarter_comparison_for_ui(result)
+    if soic_cmp.empty:
+        return pd.DataFrame(
+            columns=[
+                "psf",
+                "quarter_code",
+                "old_demand",
+                "new_demand",
+                "delta_abs",
+                "delta_pct",
+                "flag_gt_5pct",
+            ]
+        )
+
+    out = soic_cmp.rename(
+        columns={
+            "old_soic_wafer_qty": "old_demand",
+            "new_soic_wafer_qty": "new_demand",
+        }
+    ).copy()
+    out["old_demand"] = pd.to_numeric(out["old_demand"], errors="coerce").fillna(0).astype("Int64")
+    out["new_demand"] = pd.to_numeric(out["new_demand"], errors="coerce").fillna(0).astype("Int64")
+    out["quarter_code"] = pd.to_numeric(out["quarter_code"], errors="coerce").astype("Int64")
+    out["delta_abs"] = pd.to_numeric(out["delta_abs"], errors="coerce")
+    out["delta_pct"] = pd.to_numeric(out["delta_pct"], errors="coerce")
+    out["flag_gt_5pct"] = out["flag_gt_5pct"].fillna(False).astype(bool)
+    return out.loc[
+        :,
+        [
+            "psf",
+            "quarter_code",
+            "old_demand",
+            "new_demand",
+            "delta_abs",
+            "delta_pct",
+            "flag_gt_5pct",
+        ],
+    ]
+
+
+def _build_rca_trigger_comparison_from_cowos(result: Phase1PipelineResult) -> pd.DataFrame:
+    """Build RCA-compatible case table using COWOS/interposer quarterly flags."""
+
+    cowos_cmp = _build_cowos_quarter_comparison_for_ui(result)
+    if cowos_cmp.empty:
+        return pd.DataFrame(
+            columns=[
+                "psf",
+                "quarter_code",
+                "old_demand",
+                "new_demand",
+                "delta_abs",
+                "delta_pct",
+                "flag_gt_5pct",
+            ]
+        )
+
+    out = cowos_cmp.rename(
+        columns={
+            "old_interposer_qty": "old_demand",
+            "new_interposer_qty": "new_demand",
+        }
+    ).copy()
+    out["old_demand"] = pd.to_numeric(out["old_demand"], errors="coerce").fillna(0).astype("Int64")
+    out["new_demand"] = pd.to_numeric(out["new_demand"], errors="coerce").fillna(0).astype("Int64")
+    out["quarter_code"] = pd.to_numeric(out["quarter_code"], errors="coerce").astype("Int64")
+    out["delta_abs"] = pd.to_numeric(out["delta_abs"], errors="coerce")
+    out["delta_pct"] = pd.to_numeric(out["delta_pct"], errors="coerce")
+    out["flag_gt_5pct"] = out["flag_gt_5pct"].fillna(False).astype(bool)
+    return out.loc[
+        :,
+        [
+            "psf",
+            "quarter_code",
+            "old_demand",
+            "new_demand",
+            "delta_abs",
+            "delta_pct",
+            "flag_gt_5pct",
+        ],
+    ]
+
+
+def _build_yield_change_pivots_for_soic_quarter(
+    detail_df: pd.DataFrame,
+    old_report_name: str,
+    new_report_name: str,
+    soic_output_quarter: int,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, list[str]]:
+    """Build old/new/delta yield avg pivots filtered by SOIC output quarter."""
+
+    yield_fields = [
+        "yield_soic_aggregated",
+        "yield_interposer_bump",
+        "yield_board",
+        "yield_tmp",
+        "yield_cow",
+        "yield_os",
+        "yield_ast",
+        "yield_ubi",
+        "yield_ft",
+        "yield_slt",
+        "yield_fuse_pack",
+    ]
+    available_yield_fields = [c for c in yield_fields if c in detail_df.columns]
+    if not available_yield_fields:
+        empty = pd.DataFrame()
+        return empty, empty, empty, []
+
+    work = detail_df.loc[:, ["report_name", "psf", "soic_out_month"] + available_yield_fields].copy()
+    work["soic_out_month"] = pd.to_numeric(work["soic_out_month"], errors="coerce").astype("Int64")
+    work["soic_output_quarter"] = (
+        (work["soic_out_month"] // 100) * 100 + ((work["soic_out_month"] % 100 - 1) // 3 + 1)
+    ).astype("Int64")
+    work = work[work["soic_output_quarter"] == int(soic_output_quarter)].copy()
+    if work.empty:
+        empty = pd.DataFrame()
+        return empty, empty, empty, available_yield_fields
+
+    old_df = work[work["report_name"] == old_report_name]
+    new_df = work[work["report_name"] == new_report_name]
+
+    old_pivot = old_df.groupby("psf", dropna=False)[available_yield_fields].mean(numeric_only=True)
+    new_pivot = new_df.groupby("psf", dropna=False)[available_yield_fields].mean(numeric_only=True)
+
+    all_psf = old_pivot.index.union(new_pivot.index)
+    old_pivot = old_pivot.reindex(all_psf)
+    new_pivot = new_pivot.reindex(all_psf)
+    delta_pivot = new_pivot - old_pivot
+    return old_pivot, new_pivot, delta_pivot, available_yield_fields
+
+
+def _render_soic_trigger_yield_change_block(
+    result: Phase1PipelineResult,
+    selected_row: pd.Series,
+    state_prefix: str,
+) -> None:
+    """Render yield-change pivots for SOIC-trigger RCA case."""
+
+    quarter_code_val = pd.to_numeric(pd.Series([selected_row.get("quarter_code")]), errors="coerce").iloc[0]
+    if pd.isna(quarter_code_val):
+        return
+    soic_output_quarter = int(quarter_code_val)
+
+    run_meta = st.session_state.get("phase1_run_meta", {})
+    old_report_name_hint = str(run_meta.get("old_report_name", "old_report"))
+    new_report_name_hint = str(run_meta.get("new_report_name", "new_report"))
+    old_report_name, new_report_name = _resolve_report_names(
+        result.soic_grouped,
+        old_report_name_hint=old_report_name_hint,
+        new_report_name_hint=new_report_name_hint,
+    )
+    old_source_file = run_meta.get("old_source_file")
+    new_source_file = run_meta.get("new_source_file")
+    old_title = _extract_file_stem(old_source_file, old_report_name)
+    new_title = _extract_file_stem(new_source_file, new_report_name)
+
+    old_pivot, new_pivot, delta_pivot, yield_cols = _build_yield_change_pivots_for_soic_quarter(
+        detail_df=result.canonical_detail,
+        old_report_name=old_report_name,
+        new_report_name=new_report_name,
+        soic_output_quarter=soic_output_quarter,
+    )
+
+    st.markdown("**Yield Change (Avg) by SOIC Output Quarter**")
+    st.caption(
+        f"Filter: soic_output_quarter={soic_output_quarter}. "
+        "Rows=PSF, Columns=yield fields, Values=avg."
+    )
+
+    if old_pivot.empty and new_pivot.empty:
+        st.info("No yield rows found for this SOIC output quarter.")
+        return
+
+    threshold = float(RCAConfig().yield_change_threshold_pct)
+    styles = pd.DataFrame("", index=new_pivot.index, columns=new_pivot.columns)
+    if not delta_pivot.empty:
+        change_mask = delta_pivot.abs() >= threshold
+        styles = styles.where(~change_mask, "background-color: #fff3e0")
+
+    old_display = old_pivot.reset_index()
+    new_display = new_pivot.reset_index()
+    delta_display = delta_pivot.reset_index()
+
+    st.markdown(f"**{old_title} (Old Report)**")
+    st.dataframe(old_display, use_container_width=True)
+
+    st.markdown(f"**{new_title} (New Report)**")
+    try:
+        styled_new = new_display.style.format(precision=4)
+        if yield_cols:
+            style_matrix = pd.DataFrame("", index=new_display.index, columns=new_display.columns)
+            for col in yield_cols:
+                if col in style_matrix.columns and col in styles.columns:
+                    style_matrix[col] = styles[col].values
+            styled_new = styled_new.apply(lambda _: style_matrix, axis=None)
+        st.dataframe(styled_new, use_container_width=True)
+    except Exception:
+        st.dataframe(new_display, use_container_width=True)
+
+    st.markdown("**Delta (New - Old)**")
+    st.dataframe(delta_display, use_container_width=True)
+    st.caption(f"Highlighted cells in New Report where abs(delta) >= {threshold:.4f}.")
+
+
 def _render_comparison_table(result: Phase1PipelineResult) -> None:
     """Render comparison tab tables for demand and SOIC wafer quantities."""
 
@@ -604,36 +867,13 @@ def _render_comparison_table(result: Phase1PipelineResult) -> None:
     )
 
 
-def _render_rca_table(result: Phase1PipelineResult) -> None:
-    """Render Phase 2 RCA table and explanations."""
-
-    st.subheader("Root Cause Analysis (RCA)")
-    st.caption("Runs deterministic RCA on flagged comparison rows (`flag_gt_5pct=True`).")
-
-    if "phase2_rca_result" not in st.session_state:
-        if not st.button("Run RCA", key="run_rca_button", type="primary"):
-            st.info("Click **Run RCA** to analyze flagged quarter changes.")
-            return
-
-        try:
-            with st.spinner("Running RCA engine..."):
-                rca_df = run_rca_for_all_flagged_cases(
-                    detail_df=result.canonical_detail,
-                    comparison_df=result.comparison,
-                    config=RCAConfig(run_flagged_only=True),
-                )
-                st.session_state["phase2_rca_result"] = rca_df
-        except SchemaValidationError as exc:
-            st.error(f"RCA schema validation error: {exc}")
-            return
-        except Exception as exc:
-            st.exception(exc)
-            return
-
-    rca_df = st.session_state.get("phase2_rca_result", pd.DataFrame())
-    if rca_df.empty:
-        st.warning("RCA returned no rows. Check whether any flagged cases exist.")
-        return
+def _render_rca_results_view(
+    *,
+    result: Phase1PipelineResult,
+    rca_df: pd.DataFrame,
+    state_prefix: str,
+) -> None:
+    """Render RCA output table and explanation blocks."""
 
     total_cases = len(rca_df)
     mixed_cases = int((rca_df["final_driver_family"] == "Mixed").sum()) if "final_driver_family" in rca_df else 0
@@ -647,7 +887,12 @@ def _render_rca_table(result: Phase1PipelineResult) -> None:
     family_options = ["All"]
     if "primary_driver_family" in rca_df:
         family_options.extend(sorted([str(x) for x in rca_df["primary_driver_family"].dropna().unique().tolist()]))
-    family_filter = st.selectbox("Filter by primary driver family", options=family_options, index=0)
+    family_filter = st.selectbox(
+        "Filter by primary driver family",
+        options=family_options,
+        index=0,
+        key=f"rca_family_filter_{state_prefix}",
+    )
 
     view_df = rca_df.copy()
     if family_filter != "All":
@@ -692,7 +937,7 @@ def _render_rca_table(result: Phase1PipelineResult) -> None:
         data=_df_to_csv_bytes(view_df),
         file_name="rca_evidence.csv",
         mime="text/csv",
-        key="download_rca",
+        key=f"download_rca_{state_prefix}",
     )
 
     if "explanation" in view_df.columns and not view_df.empty:
@@ -701,12 +946,73 @@ def _render_rca_table(result: Phase1PipelineResult) -> None:
             lambda r: f"{r.get('psf', 'NA')} | {r.get('quarter_code', 'NA')}",
             axis=1,
         ).tolist()
-        selected_label = st.selectbox("Select case", options=case_labels, index=0, key="rca_case_select")
+        selected_label = st.selectbox(
+            "Select case",
+            options=case_labels,
+            index=0,
+            key=f"rca_case_select_{state_prefix}",
+        )
         selected_idx = case_labels.index(selected_label)
         selected_explanation = str(view_df.iloc[selected_idx]["explanation"])
-        st.text_area("Explanation", value=selected_explanation, height=320)
+        st.markdown("Explanation")
+        st.code(selected_explanation)
         selected_row = view_df.iloc[selected_idx]
-        _render_ct_simulation_detail(selected_row)
+        _render_ct_simulation_detail(
+            selected_row,
+            key_prefix=state_prefix,
+            focus_mode="soic" if state_prefix == "soic" else ("cowos" if state_prefix == "cowos" else "all"),
+        )
+        if state_prefix == "soic":
+            _render_soic_trigger_yield_change_block(
+                result=result,
+                selected_row=selected_row,
+                state_prefix=state_prefix,
+            )
+
+
+def _render_rca_table(
+    *,
+    result: Phase1PipelineResult,
+    title: str,
+    caption: str,
+    trigger_df: pd.DataFrame,
+    case_quarter_basis: str,
+    state_key: str,
+    run_button_key: str,
+    state_prefix: str,
+) -> None:
+    """Render one RCA tab with configurable trigger source and case quarter basis."""
+
+    st.subheader(title)
+    st.caption(caption)
+
+    if state_key not in st.session_state:
+        if not st.button("Run RCA", key=run_button_key, type="primary"):
+            st.info("Click **Run RCA** to analyze flagged quarter changes.")
+            return
+
+        try:
+            with st.spinner("Running RCA engine..."):
+                rca_df = run_rca_for_all_flagged_cases(
+                    detail_df=result.canonical_detail,
+                    comparison_df=trigger_df,
+                    config=RCAConfig(run_flagged_only=True),
+                    case_quarter_basis=case_quarter_basis,
+                )
+                st.session_state[state_key] = rca_df
+        except SchemaValidationError as exc:
+            st.error(f"RCA schema validation error: {exc}")
+            return
+        except Exception as exc:
+            st.exception(exc)
+            return
+
+    rca_df = st.session_state.get(state_key, pd.DataFrame())
+    if rca_df.empty:
+        st.warning("RCA returned no rows for this trigger.")
+        return
+
+    _render_rca_results_view(result=result, rca_df=rca_df, state_prefix=state_prefix)
 
 
 def _render_results(result: Phase1PipelineResult) -> None:
@@ -722,7 +1028,9 @@ def _render_results(result: Phase1PipelineResult) -> None:
             "COWOS Summary",
             "Quarterly Summary",
             "Comparison",
-            "RCA",
+            "RCA (Demand Trigger)",
+            "RCA (SOIC Trigger)",
+            "RCA (CoWos Trigger)",
         ]
     )
 
@@ -906,7 +1214,46 @@ def _render_results(result: Phase1PipelineResult) -> None:
         _render_comparison_table(result)
 
     with tabs[5]:
-        _render_rca_table(result)
+        _render_rca_table(
+            result=result,
+            title="Root Cause Analysis (RCA)",
+            caption="Runs deterministic RCA on flagged demand comparison rows (`flag_gt_5pct=True`).",
+            trigger_df=result.comparison,
+            case_quarter_basis="demand_quarter",
+            state_key="phase2_rca_result_demand",
+            run_button_key="run_rca_button_demand",
+            state_prefix="demand",
+        )
+
+    with tabs[6]:
+        _render_rca_table(
+            result=result,
+            title="Root Cause Analysis (RCA) - SOIC Trigger",
+            caption=(
+                "Runs deterministic RCA on flagged SOIC quarterly rows "
+                "(`abs(soic_wafer_qty_delta_pct) > threshold`)."
+            ),
+            trigger_df=_build_rca_trigger_comparison_from_soic(result),
+            case_quarter_basis="soic_output_quarter",
+            state_key="phase2_rca_result_soic",
+            run_button_key="run_rca_button_soic",
+            state_prefix="soic",
+        )
+
+    with tabs[7]:
+        _render_rca_table(
+            result=result,
+            title="Root Cause Analysis (RCA) - CoWos Trigger",
+            caption=(
+                "Runs deterministic RCA on flagged COWOS/interposer quarterly rows "
+                "(`abs(interposer_qty_delta_pct) > threshold`)."
+            ),
+            trigger_df=_build_rca_trigger_comparison_from_cowos(result),
+            case_quarter_basis="cowos_output_quarter",
+            state_key="phase2_rca_result_cowos",
+            run_button_key="run_rca_button_cowos",
+            state_prefix="cowos",
+        )
 
 
 def main() -> None:
@@ -1003,7 +1350,13 @@ def main() -> None:
                     "threshold": threshold_pct / 100.0,
                 }
                 st.session_state.pop("phase2_rca_result", None)
+                st.session_state.pop("phase2_rca_result_demand", None)
+                st.session_state.pop("phase2_rca_result_soic", None)
+                st.session_state.pop("phase2_rca_result_cowos", None)
                 st.session_state.pop("rca_case_select", None)
+                st.session_state.pop("rca_case_select_demand", None)
+                st.session_state.pop("rca_case_select_soic", None)
+                st.session_state.pop("rca_case_select_cowos", None)
 
         except SchemaValidationError as exc:
             st.error(f"Schema validation error: {exc}")

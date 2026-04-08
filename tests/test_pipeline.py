@@ -6,7 +6,11 @@ import unittest
 
 import pandas as pd
 
-from src.compare import compare_quarterly_demand, compare_quarterly_soic_wafer
+from src.compare import (
+    compare_quarterly_demand,
+    compare_quarterly_interposer_qty,
+    compare_quarterly_soic_wafer,
+)
 from src.config import REQUIRED_PHASE1_COLUMNS
 from src.pipeline import run_phase1_pipeline
 from src.schema import SchemaValidationError
@@ -231,6 +235,41 @@ class TestPhase1Pipeline(unittest.TestCase):
         self.assertEqual(int(m1["new_soic_wafer_qty"]), 131)
         self.assertEqual(int(m1["delta_abs"]), 10)
         self.assertEqual(m1["change_type"], "increase")
+        self.assertTrue(bool(m1["flag_gt_5pct"]))
+
+        self.assertEqual(m2["change_type"], "dropped")
+        self.assertTrue(bool(m2["flag_gt_5pct"]))
+
+        self.assertEqual(m3["change_type"], "new")
+        self.assertTrue(bool(m3["flag_gt_5pct"]))
+
+    def test_compare_quarterly_interposer_from_output_month(self) -> None:
+        old = pd.DataFrame(
+            {
+                "psf": ["M1", "M1", "M2"],
+                "cowos_out_month": [202604, 202605, 202604],
+                "interposer_qty": [200.4, 10.4, 0.0],
+            }
+        )
+        new = pd.DataFrame(
+            {
+                "psf": ["M1", "M1", "M3"],
+                "cowos_out_month": [202604, 202605, 202604],
+                "interposer_qty": [190.6, 9.4, 50.0],
+            }
+        )
+
+        out = compare_quarterly_interposer_qty(old, new, threshold=0.05)
+
+        m1 = out[out["psf"] == "M1"].iloc[0]
+        m2 = out[out["psf"] == "M2"].iloc[0]
+        m3 = out[out["psf"] == "M3"].iloc[0]
+
+        self.assertEqual(int(m1["quarter_code"]), 202602)
+        self.assertEqual(int(m1["old_interposer_qty"]), 211)
+        self.assertEqual(int(m1["new_interposer_qty"]), 200)
+        self.assertEqual(int(m1["delta_abs"]), -11)
+        self.assertEqual(m1["change_type"], "decrease")
         self.assertTrue(bool(m1["flag_gt_5pct"]))
 
         self.assertEqual(m2["change_type"], "dropped")
