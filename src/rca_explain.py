@@ -49,6 +49,25 @@ def _fmt_formula_trace(value: Any) -> str:
     return str(value)
 
 
+def _fmt_map(value: Any) -> str:
+    if value is None:
+        return "None"
+    if isinstance(value, dict):
+        return json.dumps(value, sort_keys=True)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return "None"
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return json.dumps(parsed, sort_keys=True)
+        except Exception:
+            return text
+        return text
+    return str(value)
+
+
 def build_explanation(
     psf: str,
     quarter_code: int,
@@ -70,6 +89,7 @@ def build_explanation(
     case_basis = str(evidence.get("case_quarter_basis", ""))
     is_soic_focus = case_basis == "soic_output_quarter"
     is_cowos_focus = case_basis == "cowos_output_quarter"
+    is_ivr_focus = case_basis == "ivr_output_quarter"
 
     lines: list[str] = [
         f"Product: {psf}",
@@ -90,16 +110,20 @@ def build_explanation(
                     f"SOIC qty delta: {_fmt_pct(evidence.get('soic_qty_delta_pct', float('nan')))}."
                 ),
                 (
-                    f"- SOIC EGU delta: {_fmt_pct(evidence.get('soic_egu_delta_pct', float('nan')))}; "
-                    f"COWOS EGU delta: {_fmt_pct(evidence.get('cowos_egu_delta_pct', float('nan')))}."
+                    f"- SOIC EGU delta: {_fmt_pct(evidence.get('soic_egu_delta_pct', float('nan')))} "
+                    f"(abs={_fmt_num(evidence.get('soic_egu_delta_abs', float('nan')))}); "
+                    f"COWOS EGU delta: {_fmt_pct(evidence.get('cowos_egu_delta_pct', float('nan')))} "
+                    f"(abs={_fmt_num(evidence.get('cowos_egu_delta_abs', float('nan')))})."
                 ),
                 (
                     f"- Changed CT fields: {_fmt_list(evidence.get('changed_ct_fields'))}; "
                     f"Changed CT stages: {_fmt_list(evidence.get('ct_changed_stages'))}; "
-                    f"CT stage delta weeks: {_fmt_list(evidence.get('ct_stage_delta_weeks_json'))}; "
                     f"SOIC={evidence.get('ct_impacts_soic')}; "
                     f"Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}; "
                     f"Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
+                ),
+                (
+                    f"- CT stage delta weeks: {_fmt_list(evidence.get('ct_stage_delta_weeks_json'))}."
                 ),
                 (
                     f"- CT simulated shift weeks: "
@@ -111,9 +135,13 @@ def build_explanation(
                 ),
                 (
                     f"- Contribution (SOIC): "
-                    f"demand={_fmt_num(evidence.get('demand_contribution_soic_qty', float('nan')))}, "
-                    f"yield={_fmt_num(evidence.get('yield_contribution_soic_qty', float('nan')))}, "
-                    f"CT-shift={_fmt_num(evidence.get('ct_shift_soic_qty', float('nan')))}."
+                    f"demand-driven={_fmt_num(evidence.get('demand_contribution_soic_qty', float('nan')))}, "
+                    f"yield-driven={_fmt_num(evidence.get('yield_contribution_soic_qty', float('nan')))}, "
+                    f"CT-driven={_fmt_num(evidence.get('ct_shift_soic_qty', float('nan')))}."
+                ),
+                (
+                    f"- Decomposition top contributor by SOIC output quarter: "
+                    f"{_fmt_map(evidence.get('decomp_soic_top_contributor_by_quarter'))}."
                 ),
             ]
         )
@@ -125,16 +153,20 @@ def build_explanation(
                     f"Interposer qty delta: {_fmt_pct(evidence.get('interposer_qty_delta_pct', float('nan')))}."
                 ),
                 (
-                    f"- SOIC EGU delta: {_fmt_pct(evidence.get('soic_egu_delta_pct', float('nan')))}; "
-                    f"COWOS EGU delta: {_fmt_pct(evidence.get('cowos_egu_delta_pct', float('nan')))}."
+                    f"- SOIC EGU delta: {_fmt_pct(evidence.get('soic_egu_delta_pct', float('nan')))} "
+                    f"(abs={_fmt_num(evidence.get('soic_egu_delta_abs', float('nan')))}); "
+                    f"COWOS EGU delta: {_fmt_pct(evidence.get('cowos_egu_delta_pct', float('nan')))} "
+                    f"(abs={_fmt_num(evidence.get('cowos_egu_delta_abs', float('nan')))})."
                 ),
                 (
                     f"- Changed CT fields: {_fmt_list(evidence.get('changed_ct_fields'))}; "
                     f"Changed CT stages: {_fmt_list(evidence.get('ct_changed_stages'))}; "
-                    f"CT stage delta weeks: {_fmt_list(evidence.get('ct_stage_delta_weeks_json'))}; "
                     f"Interposer={evidence.get('ct_impacts_interposer')}; "
                     f"Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}; "
                     f"Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
+                ),
+                (
+                    f"- CT stage delta weeks: {_fmt_list(evidence.get('ct_stage_delta_weeks_json'))}."
                 ),
                 (
                     f"- CT simulated shift weeks: "
@@ -146,9 +178,50 @@ def build_explanation(
                 ),
                 (
                     f"- Contribution (Interposer): "
-                    f"demand={_fmt_num(evidence.get('demand_contribution_interposer_qty', float('nan')))}, "
-                    f"yield={_fmt_num(evidence.get('yield_contribution_interposer_qty', float('nan')))}, "
-                    f"CT-shift={_fmt_num(evidence.get('ct_shift_interposer_qty', float('nan')))}."
+                    f"demand-driven={_fmt_num(evidence.get('demand_contribution_interposer_qty', float('nan')))}, "
+                    f"yield-driven={_fmt_num(evidence.get('yield_contribution_interposer_qty', float('nan')))}, "
+                    f"CT-driven={_fmt_num(evidence.get('ct_shift_interposer_qty', float('nan')))}."
+                ),
+                (
+                    f"- Decomposition top contributor by COWOS output quarter: "
+                    f"{_fmt_map(evidence.get('decomp_cowos_top_contributor_by_quarter'))}."
+                ),
+            ]
+        )
+    elif is_ivr_focus:
+        lines.extend(
+            [
+                (
+                    f"- Demand delta: {_fmt_pct(evidence.get('demand_delta_pct', float('nan')))}; "
+                    f"IVR wafer delta: {_fmt_pct(evidence.get('ivr_wafer_delta_pct', float('nan')))}."
+                ),
+                (
+                    f"- Changed CT fields: {_fmt_list(evidence.get('changed_ct_fields'))}; "
+                    f"Changed CT stages: {_fmt_list(evidence.get('ct_changed_stages'))}; "
+                    f"IVR={evidence.get('ct_impacts_ivr')}; "
+                    f"Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}; "
+                    f"Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
+                ),
+                (
+                    f"- CT stage delta weeks: {_fmt_list(evidence.get('ct_stage_delta_weeks_json'))}."
+                ),
+                (
+                    f"- CT simulated shift weeks: "
+                    f"IVR={_fmt_num(evidence.get('ct_shift_weeks_ivr', float('nan')))}."
+                ),
+                (
+                    f"- IVR month shift: {evidence.get('ivr_shift_from_month')} -> "
+                    f"{evidence.get('ivr_shift_to_month')} ({evidence.get('ivr_shift_direction')})."
+                ),
+                (
+                    f"- Contribution (IVR wafer): "
+                    f"demand-driven={_fmt_num(evidence.get('demand_contribution_ivr_wafer', float('nan')))}, "
+                    f"yield-driven={_fmt_num(evidence.get('yield_contribution_ivr_wafer', float('nan')))}, "
+                    f"CT-driven={_fmt_num(evidence.get('ct_shift_ivr_qty', float('nan')))}."
+                ),
+                (
+                    f"- Decomposition top contributor by IVR output quarter: "
+                    f"{_fmt_map(evidence.get('decomp_ivr_top_contributor_by_quarter'))}."
                 ),
             ]
         )
@@ -161,17 +234,21 @@ def build_explanation(
                     f"Interposer qty delta: {_fmt_pct(evidence.get('interposer_qty_delta_pct', float('nan')))}."
                 ),
                 (
-                    f"- SOIC EGU delta: {_fmt_pct(evidence.get('soic_egu_delta_pct', float('nan')))}; "
-                    f"COWOS EGU delta: {_fmt_pct(evidence.get('cowos_egu_delta_pct', float('nan')))}."
+                    f"- SOIC EGU delta: {_fmt_pct(evidence.get('soic_egu_delta_pct', float('nan')))} "
+                    f"(abs={_fmt_num(evidence.get('soic_egu_delta_abs', float('nan')))}); "
+                    f"COWOS EGU delta: {_fmt_pct(evidence.get('cowos_egu_delta_pct', float('nan')))} "
+                    f"(abs={_fmt_num(evidence.get('cowos_egu_delta_abs', float('nan')))})."
                 ),
                 (
                     f"- Changed CT fields: {_fmt_list(evidence.get('changed_ct_fields'))}; "
                     f"Changed CT stages: {_fmt_list(evidence.get('ct_changed_stages'))}; "
-                    f"CT stage delta weeks: {_fmt_list(evidence.get('ct_stage_delta_weeks_json'))}; "
                     f"CT impacts: SOIC={evidence.get('ct_impacts_soic')}, "
                     f"Interposer={evidence.get('ct_impacts_interposer')}; "
                     f"Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}; "
                     f"Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
+                ),
+                (
+                    f"- CT stage delta weeks: {_fmt_list(evidence.get('ct_stage_delta_weeks_json'))}."
                 ),
                 (
                     f"- CT simulated shift weeks: SOIC={_fmt_num(evidence.get('ct_shift_weeks_soic', float('nan')))}, "
@@ -184,14 +261,15 @@ def build_explanation(
                     f"{evidence.get('cowos_shift_to_month')} ({evidence.get('cowos_shift_direction')})."
                 ),
                 (
-                    f"- Contribution (SOIC): demand={_fmt_num(evidence.get('demand_contribution_soic_qty', float('nan')))}, "
-                    f"yield={_fmt_num(evidence.get('yield_contribution_soic_qty', float('nan')))}, "
-                    f"CT-shift={_fmt_num(evidence.get('ct_shift_soic_qty', float('nan')))}."
+                    f"- Contribution (SOIC): "
+                    f"demand-driven={_fmt_num(evidence.get('demand_contribution_soic_qty', float('nan')))}, "
+                    f"yield-driven={_fmt_num(evidence.get('yield_contribution_soic_qty', float('nan')))}, "
+                    f"CT-driven={_fmt_num(evidence.get('ct_shift_soic_qty', float('nan')))}."
                 ),
                 (
-                    f"- Contribution (Interposer): demand={_fmt_num(evidence.get('demand_contribution_interposer_qty', float('nan')))}, "
-                    f"yield={_fmt_num(evidence.get('yield_contribution_interposer_qty', float('nan')))}, "
-                    f"CT-shift={_fmt_num(evidence.get('ct_shift_interposer_qty', float('nan')))}."
+                    f"- Contribution (Interposer): demand-driven={_fmt_num(evidence.get('demand_contribution_interposer_qty', float('nan')))}, "
+                    f"yield-driven={_fmt_num(evidence.get('yield_contribution_interposer_qty', float('nan')))}, "
+                    f"CT-driven={_fmt_num(evidence.get('ct_shift_interposer_qty', float('nan')))}."
                 ),
                 (
                     "- Demand context is calendar-based (quarter_code/month_code/week_code); "
@@ -204,6 +282,14 @@ def build_explanation(
                 ),
                 (
                     f"- CT simulation formulas: {_fmt_formula_trace(evidence.get('ct_formula_trace_json'))}."
+                ),
+                (
+                    f"- Decomposition top contributor by SOIC output quarter: "
+                    f"{_fmt_map(evidence.get('decomp_soic_top_contributor_by_quarter'))}."
+                ),
+                (
+                    f"- Decomposition top contributor by COWOS output quarter: "
+                    f"{_fmt_map(evidence.get('decomp_cowos_top_contributor_by_quarter'))}."
                 ),
             ]
         )
@@ -227,6 +313,13 @@ def build_explanation(
             lines.append(
                 f"- Demand impact by COWOS output quarter: {evidence.get('demand_cowos_output_quarter_impact_map')}."
             )
+        elif is_ivr_focus:
+            lines.append(
+                f"- Demand impact by IVR output month: {evidence.get('demand_ivr_output_month_impact_map')}."
+            )
+            lines.append(
+                f"- Demand impact by IVR output quarter: {evidence.get('demand_ivr_output_quarter_impact_map')}."
+            )
         else:
             lines.append(
                 f"- Demand impact by SOIC output month: {evidence.get('demand_soic_output_month_impact_map')}."
@@ -241,15 +334,41 @@ def build_explanation(
                 f"- Demand impact by COWOS output quarter: {evidence.get('demand_cowos_output_quarter_impact_map')}."
             )
 
-    if bool(evidence.get("timing_shift_detected")):
-        lines.append(
-            (
-                f"- CT timing shift detected: {evidence.get('shift_direction')} "
-                f"({evidence.get('shift_from_quarter')} -> {evidence.get('shift_to_quarter')})."
+    timing_shift_detected = bool(evidence.get("timing_shift_detected"))
+    if is_soic_focus:
+        if timing_shift_detected and bool(evidence.get("ct_impacts_soic")):
+            lines.append(
+                (
+                    f"- CT timing shift detected: {evidence.get('shift_direction')} "
+                    f"({evidence.get('shift_from_quarter')} -> {evidence.get('shift_to_quarter')})."
+                )
             )
-        )
+    elif is_cowos_focus:
+        if timing_shift_detected and bool(evidence.get("ct_impacts_interposer")):
+            lines.append(
+                (
+                    f"- CT timing shift detected: {evidence.get('shift_direction')} "
+                    f"({evidence.get('shift_from_quarter')} -> {evidence.get('shift_to_quarter')})."
+                )
+            )
+    elif is_ivr_focus:
+        if timing_shift_detected and bool(evidence.get("ct_impacts_ivr")):
+            lines.append(
+                (
+                    f"- CT timing shift detected: {evidence.get('shift_direction')} "
+                    f"({evidence.get('shift_from_quarter')} -> {evidence.get('shift_to_quarter')})."
+                )
+            )
     else:
-        lines.append("- No CT timing-shift root-cause evidence detected.")
+        if timing_shift_detected:
+            lines.append(
+                (
+                    f"- CT timing shift detected: {evidence.get('shift_direction')} "
+                    f"({evidence.get('shift_from_quarter')} -> {evidence.get('shift_to_quarter')})."
+                )
+            )
+        else:
+            lines.append("- No CT timing-shift root-cause evidence detected.")
 
     lines.extend(
         [

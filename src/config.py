@@ -53,6 +53,17 @@ COLUMN_RENAME_MAP: dict[str, str] = {
     "SOIC Out Month": "soic_out_month",
     "CoWoS Out_Wed": "cowos_out_week",
     "SoIC out_Wed": "soic_out_week",
+    "Substrate Yield": "substrate_yield",
+    "substrate yield": "substrate_yield",
+    "IVR Yield": "yield_ivr",
+    "Substrate Ratio": "substrate_ratio",
+    "substrate ratio": "substrate_ratio",
+    "IVR DPW": "ivr_dpw",
+    "IVR Out": "ivr_out_date",
+    "IVR OUT DATE": "ivr_out_date",
+    "IVR OUT CT": "ct_ivr_out_weeks",
+    "IVR Qty": "ivr_qty",
+    "IVR Wafer": "ivr_wafer",
     "SoIC Hout_Wed": "soic_hout_week",
     "SoIC Hout Month": "soic_hout_month",
     "IVR out_Wed": "ivr_out_week",
@@ -101,6 +112,16 @@ RCA_RETAIN_COLUMNS: list[str] = [
     "cowos_out_date",
     "soic_out_week",
     "cowos_out_week",
+    "substrate_yield",
+    "yield_ivr",
+    "substrate_ratio",
+    "ivr_dpw",
+    "ct_ivr_out_weeks",
+    "ivr_qty",
+    "ivr_wafer",
+    "ivr_out_date",
+    "ivr_out_week",
+    "ivr_out_month",
 ]
 
 DETAIL_BASE_COLUMNS: list[str] = [
@@ -131,7 +152,6 @@ INTEGER_CODE_COLUMNS: list[str] = [
     "cowos_out_month",
     "soic_hout_week",
     "soic_hout_month",
-    "ivr_out_week",
     "ivr_out_month",
 ]
 
@@ -164,6 +184,13 @@ NUMERIC_MEASURE_COLUMNS: list[str] = [
     "soic_wafer_qty",
     "soic_egu",
     "cowos_egu",
+    "substrate_yield",
+    "yield_ivr",
+    "substrate_ratio",
+    "ivr_dpw",
+    "ct_ivr_out_weeks",
+    "ivr_qty",
+    "ivr_wafer",
 ]
 
 DATE_COLUMNS: list[str] = [
@@ -172,6 +199,8 @@ DATE_COLUMNS: list[str] = [
     "cowos_out_date",
     "cowos_in_date",
     "soic_out_date",
+    "ivr_out_date",
+    "ivr_out_week",
 ]
 
 PLACEHOLDER_NULL_REGEX: dict[str, object] = {

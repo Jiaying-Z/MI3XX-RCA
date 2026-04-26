@@ -3,6 +3,7 @@
 from .compare import (
     compare_quarterly_demand,
     compare_quarterly_interposer_qty,
+    compare_quarterly_ivr_wafer,
     compare_quarterly_soic_wafer,
 )
 from .io_utils import build_ingestion_summary, load_excel_report, print_ingestion_summary
@@ -15,6 +16,8 @@ from .rca_engine import (
 )
 from .summaries import (
     build_cowos_monthly_summary,
+    build_demand_monthly_summary,
+    build_ivr_monthly_summary,
     build_quarterly_demand_summary,
     build_quarterly_pivot_display,
     build_soic_monthly_summary,
@@ -32,12 +35,15 @@ __all__ = [
     "RCAConfig",
     "build_canonical_detail",
     "build_cowos_monthly_summary",
+    "build_demand_monthly_summary",
+    "build_ivr_monthly_summary",
     "build_ingestion_summary",
     "build_quarterly_demand_summary",
     "build_quarterly_pivot_display",
     "build_soic_monthly_summary",
     "compare_quarterly_demand",
     "compare_quarterly_interposer_qty",
+    "compare_quarterly_ivr_wafer",
     "compare_quarterly_soic_wafer",
     "load_excel_report",
     "normalize_headers",

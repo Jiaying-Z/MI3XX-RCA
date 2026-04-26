@@ -12,6 +12,7 @@ from .schema import SchemaValidationError, find_missing_columns
 _QUARTERLY_MIN_COLUMNS = ["psf", "quarter_code", "product_demand"]
 _SOIC_QUARTERLY_MIN_COLUMNS = ["psf", "soic_out_month", "soic_wafer_qty"]
 _INTERPOSER_QUARTERLY_MIN_COLUMNS = ["psf", "cowos_out_month", "interposer_qty"]
+_IVR_QUARTERLY_MIN_COLUMNS = ["psf", "ivr_out_month", "ivr_wafer"]
 
 _SOIC_COMPARISON_OUTPUT_COLUMNS = [
     "psf",
@@ -29,6 +30,17 @@ _INTERPOSER_COMPARISON_OUTPUT_COLUMNS = [
     "quarter_code",
     "old_interposer_qty",
     "new_interposer_qty",
+    "delta_abs",
+    "delta_pct",
+    "change_type",
+    "flag_gt_5pct",
+]
+
+_IVR_COMPARISON_OUTPUT_COLUMNS = [
+    "psf",
+    "quarter_code",
+    "old_ivr_wafer",
+    "new_ivr_wafer",
     "delta_abs",
     "delta_pct",
     "change_type",
@@ -140,6 +152,32 @@ def _prepare_interposer_quarterly_input(df: pd.DataFrame, qty_col_name: str) -> 
     return out
 
 
+def _prepare_ivr_quarterly_input(df: pd.DataFrame, qty_col_name: str) -> pd.DataFrame:
+    """Validate and normalize IVR output-month inputs into quarterly shape."""
+
+    missing = find_missing_columns(df.columns, _IVR_QUARTERLY_MIN_COLUMNS)
+    if missing:
+        raise SchemaValidationError(
+            f"IVR quarterly comparison input is missing columns: {missing}. "
+            f"Required columns: {_IVR_QUARTERLY_MIN_COLUMNS}"
+        )
+
+    out = df.loc[:, _IVR_QUARTERLY_MIN_COLUMNS].copy()
+    out["ivr_out_month"] = pd.to_numeric(out["ivr_out_month"], errors="coerce").astype("Int64")
+    out["quarter_code"] = _month_code_to_quarter_code(out["ivr_out_month"])
+    out["ivr_wafer"] = pd.to_numeric(out["ivr_wafer"], errors="coerce")
+
+    out = (
+        out.dropna(subset=["quarter_code"])
+        .groupby(["psf", "quarter_code"], dropna=False, as_index=False)
+        .agg(ivr_wafer=("ivr_wafer", "sum"))
+        .rename(columns={"ivr_wafer": qty_col_name})
+    )
+
+    out[qty_col_name] = _to_whole_number_no_decimal(out[qty_col_name]).fillna(0).astype("Int64")
+    return out
+
+
 def compare_quarterly_demand(
     old_quarterly_df: pd.DataFrame,
     new_quarterly_df: pd.DataFrame,
@@ -244,7 +282,6 @@ def compare_quarterly_soic_wafer(
 
     old_zero = merged["old_soic_wafer_qty"] == 0
     new_zero = merged["new_soic_wafer_qty"] == 0
-
     merged["change_type"] = np.select(
         condlist=[
             old_zero & (~new_zero),
@@ -307,7 +344,6 @@ def compare_quarterly_interposer_qty(
 
     old_zero = merged["old_interposer_qty"] == 0
     new_zero = merged["new_interposer_qty"] == 0
-
     merged["change_type"] = np.select(
         condlist=[
             old_zero & (~new_zero),
@@ -330,3 +366,55 @@ def compare_quarterly_interposer_qty(
 
     merged = merged.sort_values(["psf", "quarter_code"], kind="stable").reset_index(drop=True)
     return merged.loc[:, _INTERPOSER_COMPARISON_OUTPUT_COLUMNS]
+
+
+def compare_quarterly_ivr_wafer(
+    old_ivr_df: pd.DataFrame,
+    new_ivr_df: pd.DataFrame,
+    threshold: float = 0.05,
+) -> pd.DataFrame:
+    """Compare old vs new IVR wafer quantities by IVR output quarter."""
+
+    old_prepared = _prepare_ivr_quarterly_input(old_ivr_df, "old_ivr_wafer")
+    new_prepared = _prepare_ivr_quarterly_input(new_ivr_df, "new_ivr_wafer")
+
+    merged = old_prepared.merge(
+        new_prepared,
+        on=["psf", "quarter_code"],
+        how="outer",
+    )
+
+    merged["old_ivr_wafer"] = _to_whole_number_no_decimal(merged["old_ivr_wafer"]).fillna(0).astype("Int64")
+    merged["new_ivr_wafer"] = _to_whole_number_no_decimal(merged["new_ivr_wafer"]).fillna(0).astype("Int64")
+    merged["delta_abs"] = merged["new_ivr_wafer"] - merged["old_ivr_wafer"]
+
+    comparable_mask = merged["old_ivr_wafer"] != 0
+    merged["delta_pct"] = np.nan
+    merged.loc[comparable_mask, "delta_pct"] = (
+        merged.loc[comparable_mask, "delta_abs"] / merged.loc[comparable_mask, "old_ivr_wafer"]
+    )
+
+    old_zero = merged["old_ivr_wafer"] == 0
+    new_zero = merged["new_ivr_wafer"] == 0
+    merged["change_type"] = np.select(
+        condlist=[
+            old_zero & (~new_zero),
+            (~old_zero) & new_zero,
+            old_zero & new_zero,
+            merged["delta_abs"] > 0,
+            merged["delta_abs"] < 0,
+        ],
+        choicelist=["new", "dropped", "no_change", "increase", "decrease"],
+        default="no_change",
+    )
+
+    merged["flag_gt_5pct"] = False
+    merged.loc[comparable_mask, "flag_gt_5pct"] = (
+        merged.loc[comparable_mask, "delta_pct"].abs() > threshold
+    )
+
+    structural_mask = merged["change_type"].isin(["new", "dropped"])
+    merged.loc[structural_mask, "flag_gt_5pct"] = True
+
+    merged = merged.sort_values(["psf", "quarter_code"], kind="stable").reset_index(drop=True)
+    return merged.loc[:, _IVR_COMPARISON_OUTPUT_COLUMNS]

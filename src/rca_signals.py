@@ -16,6 +16,8 @@ YIELD_STAGE_FIELD_MAP: dict[str, str] = {
     "cow": "yield_cow",
     "interposer": "yield_interposer_bump",
     "soic": "yield_soic_aggregated",
+    "substrate": "substrate_yield",
+    "ivr": "yield_ivr",
 }
 
 CT_STAGE_FIELD_MAP: dict[str, str] = {
@@ -89,6 +91,8 @@ def compute_qty_signals(old_metrics: dict[str, float], new_metrics: dict[str, fl
     fields = [
         "soic_wafer_qty",
         "interposer_qty",
+        "ivr_qty",
+        "ivr_wafer",
         "asic_required_qty",
         "tmp_required_qty",
         "cowos_required_qty",
@@ -107,6 +111,7 @@ def compute_qty_signals(old_metrics: dict[str, float], new_metrics: dict[str, fl
     # Alias names used in output contract.
     out["soic_qty_delta_pct"] = out.get("soic_wafer_qty_delta_pct", float("nan"))
     out["interposer_qty_delta_pct"] = out.get("interposer_qty_delta_pct", float("nan"))
+    out["ivr_wafer_delta_pct"] = out.get("ivr_wafer_delta_pct", float("nan"))
     return out
 
 

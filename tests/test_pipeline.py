@@ -16,6 +16,7 @@ from src.pipeline import run_phase1_pipeline
 from src.schema import SchemaValidationError
 from src.summaries import (
     build_cowos_monthly_summary,
+    build_demand_monthly_summary,
     build_quarterly_demand_summary,
     build_quarterly_pivot_display,
     build_soic_monthly_summary,
@@ -35,6 +36,21 @@ class TestPhase1Pipeline(unittest.TestCase):
         )
 
         grouped, pivot = build_quarterly_demand_summary(detail)
+
+        self.assertEqual(int(grouped.loc[0, "product_demand"]), 78)
+        self.assertEqual(int(pivot.loc[0, 202601]), 78)
+
+    def test_monthly_demand_summary_rounds_to_nearest_no_decimal(self) -> None:
+        detail = pd.DataFrame(
+            {
+                "report_name": ["r1", "r1"],
+                "psf": ["M1", "M1"],
+                "month_code": [202601, 202601],
+                "product_demand": [77.58, 0.31],
+            }
+        )
+
+        grouped, pivot = build_demand_monthly_summary(detail)
 
         self.assertEqual(int(grouped.loc[0, "product_demand"]), 78)
         self.assertEqual(int(pivot.loc[0, 202601]), 78)
@@ -125,6 +141,9 @@ class TestPhase1Pipeline(unittest.TestCase):
         self.assertEqual(len(out.ingestion_summaries), 2)
         self.assertIn("2H'25", out.quarterly_pivot_display.columns)
         self.assertIn("CY26", out.quarterly_pivot_display.columns)
+        self.assertIn("month_code", out.demand_monthly_grouped.columns)
+        self.assertIn("product_demand", out.demand_monthly_grouped.columns)
+        self.assertIn(202601, out.demand_monthly_pivot.columns)
         self.assertIn("flag_gt_5pct", out.comparison.columns)
         self.assertGreater(len(out.canonical_detail), 0)
 
@@ -237,8 +256,8 @@ class TestPhase1Pipeline(unittest.TestCase):
         self.assertEqual(m1["change_type"], "increase")
         self.assertTrue(bool(m1["flag_gt_5pct"]))
 
-        self.assertEqual(m2["change_type"], "dropped")
-        self.assertTrue(bool(m2["flag_gt_5pct"]))
+        self.assertEqual(m2["change_type"], "no_change")
+        self.assertFalse(bool(m2["flag_gt_5pct"]))
 
         self.assertEqual(m3["change_type"], "new")
         self.assertTrue(bool(m3["flag_gt_5pct"]))
@@ -272,11 +291,131 @@ class TestPhase1Pipeline(unittest.TestCase):
         self.assertEqual(m1["change_type"], "decrease")
         self.assertTrue(bool(m1["flag_gt_5pct"]))
 
-        self.assertEqual(m2["change_type"], "dropped")
-        self.assertTrue(bool(m2["flag_gt_5pct"]))
+        self.assertEqual(m2["change_type"], "no_change")
+        self.assertFalse(bool(m2["flag_gt_5pct"]))
 
         self.assertEqual(m3["change_type"], "new")
         self.assertTrue(bool(m3["flag_gt_5pct"]))
+
+    def test_compare_quarterly_soic_structural_zero_rows_are_no_change(self) -> None:
+        old = pd.DataFrame(
+            {
+                "psf": ["M2", "M5"],
+                "soic_out_month": [202604, 202604],
+                "soic_wafer_qty": [0.0, 10.0],
+            }
+        )
+        new = pd.DataFrame(
+            {
+                "psf": ["M4", "M6"],
+                "soic_out_month": [202604, 202604],
+                "soic_wafer_qty": [0.0, 10.0],
+            }
+        )
+
+        out = compare_quarterly_soic_wafer(old, new, threshold=0.05)
+
+        m2 = out[out["psf"] == "M2"].iloc[0]  # old-only zero
+        m4 = out[out["psf"] == "M4"].iloc[0]  # new-only zero
+        m5 = out[out["psf"] == "M5"].iloc[0]  # old-only non-zero
+        m6 = out[out["psf"] == "M6"].iloc[0]  # new-only non-zero
+
+        self.assertEqual(m2["change_type"], "no_change")
+        self.assertFalse(bool(m2["flag_gt_5pct"]))
+        self.assertEqual(m4["change_type"], "no_change")
+        self.assertFalse(bool(m4["flag_gt_5pct"]))
+        self.assertEqual(m5["change_type"], "dropped")
+        self.assertTrue(bool(m5["flag_gt_5pct"]))
+        self.assertEqual(m6["change_type"], "new")
+        self.assertTrue(bool(m6["flag_gt_5pct"]))
+
+    def test_compare_quarterly_interposer_structural_zero_rows_are_no_change(self) -> None:
+        old = pd.DataFrame(
+            {
+                "psf": ["M2", "M5"],
+                "cowos_out_month": [202604, 202604],
+                "interposer_qty": [0.0, 10.0],
+            }
+        )
+        new = pd.DataFrame(
+            {
+                "psf": ["M4", "M6"],
+                "cowos_out_month": [202604, 202604],
+                "interposer_qty": [0.0, 10.0],
+            }
+        )
+
+        out = compare_quarterly_interposer_qty(old, new, threshold=0.05)
+
+        m2 = out[out["psf"] == "M2"].iloc[0]  # old-only zero
+        m4 = out[out["psf"] == "M4"].iloc[0]  # new-only zero
+        m5 = out[out["psf"] == "M5"].iloc[0]  # old-only non-zero
+        m6 = out[out["psf"] == "M6"].iloc[0]  # new-only non-zero
+
+        self.assertEqual(m2["change_type"], "no_change")
+        self.assertFalse(bool(m2["flag_gt_5pct"]))
+        self.assertEqual(m4["change_type"], "no_change")
+        self.assertFalse(bool(m4["flag_gt_5pct"]))
+        self.assertEqual(m5["change_type"], "dropped")
+        self.assertTrue(bool(m5["flag_gt_5pct"]))
+        self.assertEqual(m6["change_type"], "new")
+        self.assertTrue(bool(m6["flag_gt_5pct"]))
+
+    def test_compare_quarterly_soic_zero_baseline_transitions_match_ivr_logic(self) -> None:
+        old = pd.DataFrame(
+            {
+                "psf": ["A", "B", "C"],
+                "soic_out_month": [202604, 202604, 202604],
+                "soic_wafer_qty": [0.0, 10.0, 0.0],
+            }
+        )
+        new = pd.DataFrame(
+            {
+                "psf": ["A", "B", "C"],
+                "soic_out_month": [202604, 202604, 202604],
+                "soic_wafer_qty": [8.0, 0.0, 0.0],
+            }
+        )
+
+        out = compare_quarterly_soic_wafer(old, new, threshold=0.05)
+        a = out[out["psf"] == "A"].iloc[0]
+        b = out[out["psf"] == "B"].iloc[0]
+        c = out[out["psf"] == "C"].iloc[0]
+
+        self.assertEqual(a["change_type"], "new")
+        self.assertTrue(bool(a["flag_gt_5pct"]))
+        self.assertEqual(b["change_type"], "dropped")
+        self.assertTrue(bool(b["flag_gt_5pct"]))
+        self.assertEqual(c["change_type"], "no_change")
+        self.assertFalse(bool(c["flag_gt_5pct"]))
+
+    def test_compare_quarterly_interposer_zero_baseline_transitions_match_ivr_logic(self) -> None:
+        old = pd.DataFrame(
+            {
+                "psf": ["A", "B", "C"],
+                "cowos_out_month": [202604, 202604, 202604],
+                "interposer_qty": [0.0, 10.0, 0.0],
+            }
+        )
+        new = pd.DataFrame(
+            {
+                "psf": ["A", "B", "C"],
+                "cowos_out_month": [202604, 202604, 202604],
+                "interposer_qty": [8.0, 0.0, 0.0],
+            }
+        )
+
+        out = compare_quarterly_interposer_qty(old, new, threshold=0.05)
+        a = out[out["psf"] == "A"].iloc[0]
+        b = out[out["psf"] == "B"].iloc[0]
+        c = out[out["psf"] == "C"].iloc[0]
+
+        self.assertEqual(a["change_type"], "new")
+        self.assertTrue(bool(a["flag_gt_5pct"]))
+        self.assertEqual(b["change_type"], "dropped")
+        self.assertTrue(bool(b["flag_gt_5pct"]))
+        self.assertEqual(c["change_type"], "no_change")
+        self.assertFalse(bool(c["flag_gt_5pct"]))
 
 
 if __name__ == "__main__":

@@ -124,6 +124,36 @@ def _strip_text_columns(df: pd.DataFrame, columns: Iterable[str]) -> pd.DataFram
     return out
 
 
+def _month_code_from_datetime(series: pd.Series) -> pd.Series:
+    parsed = pd.to_datetime(series, errors="coerce")
+    month = parsed.dt.year * 100 + parsed.dt.month
+    return month.astype("Int64")
+
+
+def _derive_ivr_out_month_from_week(df: pd.DataFrame) -> pd.DataFrame:
+    """Derive ivr_out_month from ivr_out_week when week is present.
+
+    Business note:
+    - ivr_out_week from report is already Sunday-normalized; do not re-normalize.
+    - ivr_out_month is derived as YYYYMM from ivr_out_week.
+    """
+
+    out = df.copy()
+    if "ivr_out_week" not in out.columns:
+        return out
+
+    week_dt = pd.to_datetime(out["ivr_out_week"], errors="coerce")
+    derived_month = _month_code_from_datetime(week_dt)
+
+    if "ivr_out_month" in out.columns:
+        existing_month = pd.to_numeric(out["ivr_out_month"], errors="coerce").astype("Int64")
+        out["ivr_out_month"] = existing_month.where(existing_month.notna(), derived_month)
+    else:
+        out["ivr_out_month"] = derived_month
+
+    return out
+
+
 def standardize_report(
     df: pd.DataFrame,
     report_name: str,
@@ -145,6 +175,7 @@ def standardize_report(
 
     standardized = _coerce_numeric_types(standardized)
     standardized = _coerce_date_types(standardized)
+    standardized = _derive_ivr_out_month_from_week(standardized)
     standardized = _strip_text_columns(
         standardized,
         columns=["scenario", "psf", "product_name"],

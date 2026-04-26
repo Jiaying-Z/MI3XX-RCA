@@ -44,6 +44,16 @@ RCA_OPTIONAL_DETAIL_COLUMNS: list[str] = [
     "yield_ft",
     "yield_slt",
     "yield_fuse_pack",
+    "substrate_yield",
+    "yield_ivr",
+    "substrate_ratio",
+    "ivr_dpw",
+    "ct_ivr_out_weeks",
+    "ivr_qty",
+    "ivr_wafer",
+    "ivr_out_date",
+    "ivr_out_week",
+    "ivr_out_month",
 ]
 
 RCA_REQUIRED_COMPARISON_COLUMNS: list[str] = [
@@ -60,6 +70,8 @@ _SUM_METRIC_FIELDS: tuple[str, ...] = (
     "product_demand",
     "soic_wafer_qty",
     "interposer_qty",
+    "ivr_qty",
+    "ivr_wafer",
     "asic_required_qty",
     "tmp_required_qty",
     "cowos_required_qty",
@@ -76,6 +88,9 @@ _WEIGHTED_METRIC_FIELDS: tuple[str, ...] = (
     "yield_cow",
     "yield_interposer_bump",
     "yield_soic_aggregated",
+    "substrate_yield",
+    "yield_ivr",
+    "substrate_ratio",
 )
 
 _CT_METRIC_FIELDS: tuple[str, ...] = (
@@ -83,6 +98,7 @@ _CT_METRIC_FIELDS: tuple[str, ...] = (
     "ct_tmp_weeks",
     "ct_cowos_weeks",
     "ct_cps_ubump_weeks",
+    "ct_ivr_out_weeks",
 )
 
 _CT_STAGE_NAME_BY_FIELD: dict[str, str] = {
@@ -90,6 +106,7 @@ _CT_STAGE_NAME_BY_FIELD: dict[str, str] = {
     "ct_tmp_weeks": "TMP",
     "ct_cowos_weeks": "CoWoS",
     "ct_cps_ubump_weeks": "CPS_Ubump",
+    "ct_ivr_out_weeks": "IVR_Out",
 }
 
 _CT_VALUE_EPS = 1e-9
@@ -278,20 +295,27 @@ def aggregate_slice_metrics(
                 metrics[field] = float(ct_snapshot_metrics.get(field, float("nan")))
         return metrics
 
+    def _series_or_na(col_name: str) -> pd.Series:
+        if col_name in df.columns:
+            return df[col_name]
+        return pd.Series([pd.NA] * len(df), index=df.index)
+
     metrics: dict[str, float] = {}
     for field in _SUM_METRIC_FIELDS:
-        metrics[field] = float(pd.to_numeric(df.get(field), errors="coerce").sum(min_count=1))
+        series = pd.to_numeric(_series_or_na(field), errors="coerce")
+        total = series.sum(min_count=1)
+        metrics[field] = float(total) if pd.notna(total) else float("nan")
 
-    weight_series = pd.to_numeric(df.get("product_demand"), errors="coerce")
+    weight_series = pd.to_numeric(_series_or_na("product_demand"), errors="coerce")
     for field in _WEIGHTED_METRIC_FIELDS:
-        metrics[field] = _weighted_mean(df.get(field), weight_series)
+        metrics[field] = _weighted_mean(_series_or_na(field), weight_series)
 
     if ct_snapshot_metrics:
         for field in _CT_METRIC_FIELDS:
             metrics[field] = float(ct_snapshot_metrics.get(field, float("nan")))
     else:
         for field in _CT_METRIC_FIELDS:
-            metrics[field] = _weighted_mean(df.get(field), weight_series)
+            metrics[field] = _weighted_mean(_series_or_na(field), weight_series)
 
     return metrics
 
@@ -336,6 +360,7 @@ def extract_case_detail(
     - demand_quarter: use canonical quarter_code.
     - soic_output_quarter: derive quarter from soic_out_month (YYYYMM -> YYYYQQ).
     - cowos_output_quarter: derive quarter from cowos_out_month (YYYYMM -> YYYYQQ).
+    - ivr_output_quarter: derive quarter from ivr_out_month (YYYYMM -> YYYYQQ).
     """
 
     q = int(quarter_code)
@@ -343,14 +368,24 @@ def extract_case_detail(
     next_q = shift_quarter_code(q, 1)
 
     base = detail_df.copy()
+
+    def _coerce_optional_int64(col_name: str) -> pd.Series:
+        if col_name in base.columns:
+            return pd.to_numeric(base[col_name], errors="coerce").astype("Int64")
+        return pd.Series(pd.array([pd.NA] * len(base), dtype="Int64"), index=base.index)
+
     base["quarter_code"] = pd.to_numeric(base["quarter_code"], errors="coerce").astype("Int64")
-    base["soic_out_month"] = pd.to_numeric(base.get("soic_out_month"), errors="coerce").astype("Int64")
-    base["cowos_out_month"] = pd.to_numeric(base.get("cowos_out_month"), errors="coerce").astype("Int64")
+    base["soic_out_month"] = _coerce_optional_int64("soic_out_month")
+    base["cowos_out_month"] = _coerce_optional_int64("cowos_out_month")
+    base["ivr_out_month"] = _coerce_optional_int64("ivr_out_month")
     base["soic_output_quarter"] = (
         (base["soic_out_month"] // 100) * 100 + ((base["soic_out_month"] % 100 - 1) // 3 + 1)
     ).astype("Int64")
     base["cowos_output_quarter"] = (
         (base["cowos_out_month"] // 100) * 100 + ((base["cowos_out_month"] % 100 - 1) // 3 + 1)
+    ).astype("Int64")
+    base["ivr_output_quarter"] = (
+        (base["ivr_out_month"] // 100) * 100 + ((base["ivr_out_month"] % 100 - 1) // 3 + 1)
     ).astype("Int64")
 
     case_base = base[base["psf"].astype("string") == str(psf)]
@@ -372,6 +407,8 @@ def extract_case_detail(
         quarter_field = "soic_output_quarter"
     elif case_quarter_basis == "cowos_output_quarter":
         quarter_field = "cowos_output_quarter"
+    elif case_quarter_basis == "ivr_output_quarter":
+        quarter_field = "ivr_output_quarter"
     else:
         quarter_field = "quarter_code"
 
@@ -390,6 +427,8 @@ def extract_case_detail(
         "quarter_code": q,
         "prev_quarter_code": prev_q,
         "next_quarter_code": next_q,
+        "old_all": old_report_all,
+        "new_all": new_report_all,
         "old_current": old_current,
         "new_current": new_current,
         "old_prev": old_prev,
@@ -410,6 +449,8 @@ def extract_case_detail(
         "new_soic_out_month_distribution": build_month_distribution(new_current, "soic_out_month", "soic_wafer_qty"),
         "old_cowos_out_month_distribution": build_month_distribution(old_current, "cowos_out_month", "interposer_qty"),
         "new_cowos_out_month_distribution": build_month_distribution(new_current, "cowos_out_month", "interposer_qty"),
+        "old_ivr_out_month_distribution": build_month_distribution(old_current, "ivr_out_month", "ivr_wafer"),
+        "new_ivr_out_month_distribution": build_month_distribution(new_current, "ivr_out_month", "ivr_wafer"),
     }
 
 
@@ -427,4 +468,6 @@ def aggregate_case_metrics(case_data: dict[str, Any]) -> dict[str, Any]:
         "new_soic_out_month_distribution": case_data["new_soic_out_month_distribution"],
         "old_cowos_out_month_distribution": case_data["old_cowos_out_month_distribution"],
         "new_cowos_out_month_distribution": case_data["new_cowos_out_month_distribution"],
+        "old_ivr_out_month_distribution": case_data["old_ivr_out_month_distribution"],
+        "new_ivr_out_month_distribution": case_data["new_ivr_out_month_distribution"],
     }

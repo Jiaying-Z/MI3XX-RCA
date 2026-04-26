@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from .rca_config import RCAConfig
@@ -111,14 +112,45 @@ def classify_driver_family(
     }
 
 
-def _family_contribution_magnitudes(contribution: dict[str, Any]) -> dict[str, float]:
+def _abs_or_zero(value: Any) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if (not math.isfinite(num)) or is_nan(num):
+        return 0.0
+    return abs(num)
+
+
+def _family_contribution_magnitudes(
+    contribution: dict[str, Any],
+    case_quarter_basis: str | None = None,
+) -> dict[str, float]:
+    basis = str(case_quarter_basis or "").strip().lower()
+    if basis == "soic_output_quarter":
+        return {
+            "Demand": _abs_or_zero(contribution.get("demand_contribution_soic_qty", 0.0)),
+            "Yield": _abs_or_zero(contribution.get("yield_contribution_soic_qty", 0.0)),
+            "CycleTime": _abs_or_zero(contribution.get("ct_shift_soic_qty", 0.0)),
+        }
+    if basis == "cowos_output_quarter":
+        return {
+            "Demand": _abs_or_zero(contribution.get("demand_contribution_interposer_qty", 0.0)),
+            "Yield": _abs_or_zero(contribution.get("yield_contribution_interposer_qty", 0.0)),
+            "CycleTime": _abs_or_zero(contribution.get("ct_shift_interposer_qty", 0.0)),
+        }
+    if basis == "ivr_output_quarter":
+        return {
+            "Demand": _abs_or_zero(contribution.get("demand_contribution_ivr_wafer", 0.0)),
+            "Yield": _abs_or_zero(contribution.get("yield_contribution_ivr_wafer", 0.0)),
+            "CycleTime": _abs_or_zero(contribution.get("ct_shift_ivr_qty", 0.0)),
+        }
+    # Demand-quarter RCA remains SOIC-stream anchored for primary/secondary
+    # family ranking; COWOS/IVR-specific bases handle their own streams above.
     return {
-        "Demand": abs(float(contribution.get("demand_contribution_soic_qty", 0.0)))
-        + abs(float(contribution.get("demand_contribution_interposer_qty", 0.0))),
-        "Yield": abs(float(contribution.get("yield_contribution_soic_qty", 0.0)))
-        + abs(float(contribution.get("yield_contribution_interposer_qty", 0.0))),
-        "CycleTime": abs(float(contribution.get("ct_shift_soic_qty", 0.0)))
-        + abs(float(contribution.get("ct_shift_interposer_qty", 0.0))),
+        "Demand": _abs_or_zero(contribution.get("demand_contribution_soic_qty", 0.0)),
+        "Yield": _abs_or_zero(contribution.get("yield_contribution_soic_qty", 0.0)),
+        "CycleTime": _abs_or_zero(contribution.get("ct_shift_soic_qty", 0.0)),
     }
 
 
@@ -127,72 +159,92 @@ def assign_primary_secondary_by_contribution(
     contribution: dict[str, Any],
     stage_hints: dict[str, str | None],
     config: RCAConfig,
+    case_quarter_basis: str | None = None,
 ) -> dict[str, Any]:
-    """Assign primary/secondary families and stages by contribution magnitude."""
+    """Assign primary/secondary families and stages by contribution magnitude.
+
+    Ranking is trigger-scoped:
+    - SOIC trigger: use SOIC contribution magnitudes only.
+    - COWOS trigger: use Interposer contribution magnitudes only.
+    - Unknown basis: fallback to combined stream magnitudes.
+    """
 
     detected = classification.get("detected_families", [])
-    final = str(classification.get("final_driver_family", "Demand"))
-    magnitudes = _family_contribution_magnitudes(contribution)
+    detected_families = [str(x) for x in detected] if isinstance(detected, list) else []
+    detected_families = [fam for fam in detected_families if fam in {"Demand", "Yield", "CycleTime"}]
+    final_family = str(classification.get("final_driver_family", "") or "")
 
-    if final != "Mixed":
-        family = final
-        stage = stage_hints.get(family)
-        if stage is None:
-            stage = "demand" if family == "Demand" else "unknown"
-        return {
-            "primary_driver_family": family,
-            "primary_driver_stage": stage,
-            "secondary_driver_family": None,
-            "secondary_driver_stage": None,
-            "contribution_rank": [family],
-            "confidence": "High",
-            "family_contribution_magnitude": magnitudes,
-        }
+    ranking_families = ["Demand", "Yield", "CycleTime"]
+    if final_family == "Mixed" and detected_families:
+        ranking_families = [fam for fam in ranking_families if fam in detected_families]
 
-    # Mixed case: rank only detected families by contribution magnitude.
-    active = [(fam, magnitudes.get(fam, 0.0)) for fam in detected]
+    magnitudes = _family_contribution_magnitudes(contribution, case_quarter_basis=case_quarter_basis)
+    active = [(fam, magnitudes.get(fam, 0.0)) for fam in ranking_families]
     active.sort(key=lambda kv: kv[1], reverse=True)
 
-    if not active:
-        # Defensive fallback for unexpected input.
+    zero_epsilon = 1e-9
+    eligible = [(fam, mag) for fam, mag in active if float(mag) > zero_epsilon]
+    if not eligible:
         return {
-            "primary_driver_family": "Demand",
-            "primary_driver_stage": "demand",
-            "secondary_driver_family": None,
-            "secondary_driver_stage": None,
-            "contribution_rank": ["Demand"],
+            "primary_driver_family": "None",
+            "primary_driver_stage": "None",
+            "secondary_driver_family": "None",
+            "secondary_driver_stage": "None",
+            "contribution_rank": [],
             "confidence": "Low",
             "family_contribution_magnitude": magnitudes,
         }
 
     tol = float(config.mixed_tie_tolerance)
-    if len(active) > 1 and abs(active[0][1] - active[1][1]) <= tol:
+    if len(eligible) > 1 and abs(eligible[0][1] - eligible[1][1]) <= tol:
         precedence = {fam: i for i, fam in enumerate(config.tie_break_precedence)}
-        active.sort(key=lambda kv: (-(kv[1]), precedence.get(kv[0], 99)))
+        eligible.sort(key=lambda kv: (-(kv[1]), precedence.get(kv[0], 99)))
 
-    primary_family = active[0][0]
-    secondary_family = active[1][0] if len(active) > 1 else None
+    primary_family = eligible[0][0]
+    secondary_family = eligible[1][0] if len(eligible) > 1 else "None"
+
+    # When mixed rules detect multiple families but only one has measurable
+    # quantity contribution, preserve the detected secondary family for RCA UX.
+    if secondary_family == "None" and len(detected_families) >= 2:
+        for fam in detected_families:
+            if fam in {"Demand", "Yield", "CycleTime"} and fam != primary_family:
+                secondary_family = fam
+                break
 
     primary_stage = stage_hints.get(primary_family)
-    secondary_stage = stage_hints.get(secondary_family) if secondary_family else None
+    secondary_stage = stage_hints.get(secondary_family) if secondary_family != "None" else "None"
 
-    if primary_stage is None:
+    if not primary_stage:
         primary_stage = "demand" if primary_family == "Demand" else "unknown"
-    if secondary_family and secondary_stage is None:
+    if secondary_family == "None":
+        secondary_stage = "None"
+    elif not secondary_stage:
         secondary_stage = "demand" if secondary_family == "Demand" else "unknown"
 
-    gap = active[0][1] - (active[1][1] if len(active) > 1 else 0.0)
-    if gap > tol:
+    secondary_mag = 0.0
+    for fam, mag in eligible:
+        if fam == secondary_family:
+            secondary_mag = float(mag)
+            break
+
+    gap = eligible[0][1] - secondary_mag
+    if eligible[0][1] <= tol:
+        confidence = "Low"
+    elif gap > tol:
         confidence = "Medium"
     else:
         confidence = "Low"
+
+    rank = [fam for fam, _ in eligible]
+    if secondary_family != "None" and secondary_family not in rank:
+        rank.append(secondary_family)
 
     return {
         "primary_driver_family": primary_family,
         "primary_driver_stage": primary_stage,
         "secondary_driver_family": secondary_family,
         "secondary_driver_stage": secondary_stage,
-        "contribution_rank": [fam for fam, _ in active],
+        "contribution_rank": rank,
         "confidence": confidence,
         "family_contribution_magnitude": magnitudes,
     }

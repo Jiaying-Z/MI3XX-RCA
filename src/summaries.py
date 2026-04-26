@@ -1,4 +1,4 @@
-"""Summary builders for SOIC, COWOS, and quarterly demand tables."""
+"""Summary builders for SOIC, COWOS, IVR, and demand summary tables."""
 
 from __future__ import annotations
 
@@ -116,6 +116,62 @@ def build_cowos_monthly_summary(detail_df: pd.DataFrame) -> tuple[pd.DataFrame, 
     return grouped, pivot
 
 
+def build_ivr_monthly_summary(detail_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build grouped and pivoted IVR monthly summaries.
+
+    IVR is optional by product/report. Rows without ivr_out_month/ivr_wafer are
+    ignored in grouped output.
+    """
+
+    required_cols = {"report_name", "psf", "ivr_out_month", "ivr_wafer"}
+    if not required_cols.issubset(set(detail_df.columns)):
+        grouped = pd.DataFrame(
+            columns=["report_name", "psf", "ivr_out_month", "ivr_wafer", "ivr_qty"]
+        )
+        pivot = pd.DataFrame(columns=["report_name", "psf"])
+        return grouped, pivot
+
+    work = detail_df.loc[:, ["report_name", "psf", "ivr_out_month", "ivr_wafer"]].copy()
+    if "ivr_qty" in detail_df.columns:
+        work["ivr_qty"] = detail_df["ivr_qty"]
+    else:
+        work["ivr_qty"] = pd.NA
+
+    work["ivr_out_month"] = pd.to_numeric(work["ivr_out_month"], errors="coerce").astype("Int64")
+    work["ivr_wafer"] = pd.to_numeric(work["ivr_wafer"], errors="coerce")
+    work["ivr_qty"] = pd.to_numeric(work["ivr_qty"], errors="coerce")
+    work = work.dropna(subset=["ivr_out_month"])
+
+    if work.empty:
+        grouped = pd.DataFrame(
+            columns=["report_name", "psf", "ivr_out_month", "ivr_wafer", "ivr_qty"]
+        )
+        pivot = pd.DataFrame(columns=["report_name", "psf"])
+        return grouped, pivot
+
+    grouped = (
+        work.groupby(["report_name", "psf", "ivr_out_month"], dropna=False, as_index=False)
+        .agg(
+            ivr_wafer=("ivr_wafer", "sum"),
+            ivr_qty=("ivr_qty", "sum"),
+        )
+        .sort_values(["report_name", "psf", "ivr_out_month"], kind="stable")
+        .reset_index(drop=True)
+    )
+    grouped["ivr_wafer"] = _to_whole_number_no_decimal(grouped["ivr_wafer"])
+    grouped["ivr_qty"] = _to_whole_number_no_decimal(grouped["ivr_qty"])
+
+    pivot = _build_pivot(
+        grouped_df=grouped,
+        index_cols=["report_name", "psf"],
+        col_col="ivr_out_month",
+        value_col="ivr_wafer",
+    )
+    pivot = _whole_number_value_columns(pivot, index_cols=["report_name", "psf"])
+
+    return grouped, pivot
+
+
 def build_quarterly_demand_summary(detail_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Build grouped and pivoted quarterly demand summaries."""
 
@@ -131,6 +187,28 @@ def build_quarterly_demand_summary(detail_df: pd.DataFrame) -> tuple[pd.DataFram
         grouped_df=grouped,
         index_cols=["report_name", "psf"],
         col_col="quarter_code",
+        value_col="product_demand",
+    )
+    pivot = _whole_number_value_columns(pivot, index_cols=["report_name", "psf"])
+
+    return grouped, pivot
+
+
+def build_demand_monthly_summary(detail_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build grouped and pivoted monthly demand summaries."""
+
+    grouped = (
+        detail_df.groupby(["report_name", "psf", "month_code"], dropna=False, as_index=False)
+        .agg(product_demand=("product_demand", "sum"))
+        .sort_values(["report_name", "psf", "month_code"], kind="stable")
+        .reset_index(drop=True)
+    )
+    grouped["product_demand"] = _to_whole_number_no_decimal(grouped["product_demand"])
+
+    pivot = _build_pivot(
+        grouped_df=grouped,
+        index_cols=["report_name", "psf"],
+        col_col="month_code",
         value_col="product_demand",
     )
     pivot = _whole_number_value_columns(pivot, index_cols=["report_name", "psf"])

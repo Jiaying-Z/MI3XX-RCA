@@ -11,7 +11,7 @@ class RCAConfig:
 
     Notes:
     - Family classification is rule-driven (no score model).
-    - Contribution values are used only to rank primary/secondary in Mixed cases.
+    - Primary/secondary driver ranking uses contribution magnitudes.
     """
 
     flag_threshold_pct: float = 0.05
@@ -41,6 +41,15 @@ class RCAConfig:
     # Scope controls.
     run_flagged_only: bool = True
     case_key_fields: tuple[str, ...] = ("psf", "quarter_code")
+    # CT simulation output window for SOIC/COWOS trigger modes.
+    # - adjacent: previous/current/next output-quarter slices (default, backward compatible)
+    # - full_history: all available rows for case PSF in each report
+    ct_simulation_window_mode: str = "adjacent"
+    # Source mode for contribution fields in RCA evidence.
+    # - legacy_ratio_residual: existing ratio+residual contribution math
+    # - decomp_soic_quarter: use signed SOIC decomposition quarter row
+    #   (demand/ct/yield driven qty) matched by case output_quarter
+    contribution_source_mode: str = "legacy_ratio_residual"
 
     # Deprecated score settings kept for backward compatibility.
     demand_score_weights: dict[str, float] = field(
