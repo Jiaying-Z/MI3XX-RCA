@@ -9,7 +9,8 @@ import unittest
 import pandas as pd
 
 from src.rca_config import RCAConfig
-from src.rca_engine import run_rca_for_all_flagged_cases
+from src.rca_engine import _classify_family_from_contribution_for_basis, run_rca_for_all_flagged_cases
+from src.rca_rules import assign_primary_secondary_by_contribution
 
 
 class TestRCAEngine(unittest.TestCase):
@@ -2007,6 +2008,66 @@ class TestRCAEngine(unittest.TestCase):
         self.assertAlmostEqual(float(row["new_soic_egu"]), 10.0, places=9)
         self.assertAlmostEqual(float(row["soic_egu_delta_abs"]), 10.0, places=9)
         self.assertTrue(math.isnan(float(row["soic_egu_delta_pct"])))
+
+    def test_ivr_basis_scoped_family_override_returns_mixed_for_multiple_non_zero(self) -> None:
+        out = _classify_family_from_contribution_for_basis(
+            {
+                "demand_contribution_ivr_wafer": 24.72,
+                "yield_contribution_ivr_wafer": -12.1,
+                "ct_shift_ivr_qty": 19.3,
+            },
+            case_quarter_basis="ivr_output_quarter",
+        )
+
+        self.assertIsNotNone(out)
+        assert out is not None
+        self.assertEqual(str(out["final_driver_family"]), "Mixed")
+        self.assertEqual(set(out["detected_families"]), {"Demand", "Yield", "CycleTime"})
+
+    def test_ivr_basis_scoped_family_override_returns_none_when_all_zero(self) -> None:
+        out = _classify_family_from_contribution_for_basis(
+            {
+                "demand_contribution_ivr_wafer": 0.0,
+                "yield_contribution_ivr_wafer": 0.0,
+                "ct_shift_ivr_qty": 0.0,
+            },
+            case_quarter_basis="ivr_output_quarter",
+        )
+
+        self.assertIsNotNone(out)
+        assert out is not None
+        self.assertEqual(str(out["final_driver_family"]), "None")
+        self.assertEqual(list(out["detected_families"]), [])
+
+    def test_ivr_mixed_ranking_uses_abs_ivr_contribution_for_primary_secondary(self) -> None:
+        classification = _classify_family_from_contribution_for_basis(
+            {
+                "demand_contribution_ivr_wafer": 24.72,
+                "yield_contribution_ivr_wafer": -12.1,
+                "ct_shift_ivr_qty": 19.3,
+            },
+            case_quarter_basis="ivr_output_quarter",
+        )
+
+        self.assertIsNotNone(classification)
+        assert classification is not None
+
+        ranked = assign_primary_secondary_by_contribution(
+            classification=classification,
+            contribution={
+                "demand_contribution_ivr_wafer": 24.72,
+                "yield_contribution_ivr_wafer": -12.1,
+                "ct_shift_ivr_qty": 19.3,
+            },
+            stage_hints={"Demand": "demand", "Yield": "IVR", "CycleTime": "IVR_Out"},
+            config=RCAConfig(),
+            case_quarter_basis="ivr_output_quarter",
+        )
+
+        self.assertEqual(str(ranked["primary_driver_family"]), "Demand")
+        self.assertEqual(str(ranked["secondary_driver_family"]), "CycleTime")
+        self.assertEqual(str(ranked["primary_driver_stage"]), "demand")
+        self.assertEqual(str(ranked["secondary_driver_stage"]), "IVR_Out")
 
 
 if __name__ == "__main__":

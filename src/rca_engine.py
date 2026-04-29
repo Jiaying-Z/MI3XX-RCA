@@ -591,12 +591,25 @@ def _classify_family_from_contribution_for_basis(
 ) -> dict[str, Any] | None:
     """Optionally derive driver family directly from basis-scoped contributions.
 
-    Currently enabled for Cowos basis only to keep final/primary/secondary
-    family outputs consistent on Interposer stream.
+    Enabled for basis-specific RCA tabs to keep final/primary/secondary
+    family outputs consistent on the selected output stream.
     """
 
     basis = str(case_quarter_basis or "").strip().lower()
-    if basis != "cowos_output_quarter":
+    key_map_by_basis = {
+        "cowos_output_quarter": {
+            "Demand": "demand_contribution_interposer_qty",
+            "Yield": "yield_contribution_interposer_qty",
+            "CycleTime": "ct_shift_interposer_qty",
+        },
+        "ivr_output_quarter": {
+            "Demand": "demand_contribution_ivr_wafer",
+            "Yield": "yield_contribution_ivr_wafer",
+            "CycleTime": "ct_shift_ivr_qty",
+        },
+    }
+    key_map = key_map_by_basis.get(basis)
+    if key_map is None:
         return None
 
     def _mag(key: str) -> float:
@@ -610,9 +623,9 @@ def _classify_family_from_contribution_for_basis(
         return abs(num)
 
     magnitudes = {
-        "Demand": _mag("demand_contribution_interposer_qty"),
-        "Yield": _mag("yield_contribution_interposer_qty"),
-        "CycleTime": _mag("ct_shift_interposer_qty"),
+        "Demand": _mag(key_map["Demand"]),
+        "Yield": _mag(key_map["Yield"]),
+        "CycleTime": _mag(key_map["CycleTime"]),
     }
     active = [fam for fam in ("Demand", "Yield", "CycleTime") if magnitudes[fam] > float(epsilon)]
     if not active:

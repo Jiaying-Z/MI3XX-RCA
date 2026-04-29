@@ -1550,6 +1550,73 @@ def _build_yield_change_pivots_for_output_quarter(
     return old_pivot, new_pivot, delta_pivot, available_yield_fields
 
 
+def _build_yield_change_pivots_for_output_month(
+    detail_df: pd.DataFrame,
+    old_report_name: str,
+    new_report_name: str,
+    output_quarter: int,
+    case_quarter_basis: str,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, list[str], str | None]:
+    """Build old/new/delta yield-factor avg pivots at output-month level."""
+
+    month_col_by_basis = {
+        "soic_output_quarter": "soic_out_month",
+        "cowos_output_quarter": "cowos_out_month",
+        "ivr_output_quarter": "ivr_out_month",
+    }
+    extra_factor_cols_by_basis = {
+        "soic_output_quarter": ["soic_ndpw"],
+        "cowos_output_quarter": ["interposer_ndpw"],
+        "ivr_output_quarter": ["ivr_dpw"],
+    }
+    month_col = month_col_by_basis.get(str(case_quarter_basis))
+    if month_col is None:
+        empty = pd.DataFrame()
+        return empty, empty, empty, [], None
+
+    yield_fields = [
+        "yield_soic_aggregated",
+        "yield_interposer_bump",
+        "yield_board",
+        "yield_tmp",
+        "yield_cow",
+        "yield_os",
+        "yield_ast",
+        "yield_ubi",
+        "yield_ft",
+        "yield_slt",
+        "yield_fuse_pack",
+    ]
+    factor_fields = yield_fields + extra_factor_cols_by_basis.get(str(case_quarter_basis), [])
+    available_yield_fields = [c for c in factor_fields if c in detail_df.columns]
+    if not available_yield_fields:
+        empty = pd.DataFrame()
+        return empty, empty, empty, [], month_col
+
+    work = detail_df.loc[:, ["report_name", "psf", month_col] + available_yield_fields].copy()
+    work[month_col] = pd.to_numeric(work[month_col], errors="coerce").astype("Int64")
+    work["output_quarter"] = (
+        (work[month_col] // 100) * 100 + ((work[month_col] % 100 - 1) // 3 + 1)
+    ).astype("Int64")
+    work = work[work["output_quarter"] == int(output_quarter)].copy()
+    if work.empty:
+        empty = pd.DataFrame()
+        return empty, empty, empty, available_yield_fields, month_col
+
+    old_df = work[work["report_name"] == old_report_name]
+    new_df = work[work["report_name"] == new_report_name]
+
+    group_keys = ["psf", month_col]
+    old_pivot = old_df.groupby(group_keys, dropna=False)[available_yield_fields].mean(numeric_only=True)
+    new_pivot = new_df.groupby(group_keys, dropna=False)[available_yield_fields].mean(numeric_only=True)
+
+    all_index = old_pivot.index.union(new_pivot.index).sort_values()
+    old_pivot = old_pivot.reindex(all_index)
+    new_pivot = new_pivot.reindex(all_index)
+    delta_pivot = new_pivot - old_pivot
+    return old_pivot, new_pivot, delta_pivot, available_yield_fields, month_col
+
+
 def _render_output_quarter_yield_change_block(
     result: Phase1PipelineResult,
     selected_row: pd.Series,
@@ -1622,6 +1689,89 @@ def _render_output_quarter_yield_change_block(
             for col in yield_cols:
                 if col in style_matrix.columns and col in styles.columns:
                     style_matrix[col] = styles[col].values
+            styled_new = styled_new.apply(lambda _: style_matrix, axis=None)
+        st.dataframe(styled_new, use_container_width=True)
+    except Exception:
+        st.dataframe(new_display, use_container_width=True)
+
+    st.markdown("**Delta (New - Old)**")
+    st.dataframe(delta_display, use_container_width=True)
+    st.caption(f"Highlighted cells in New Report where abs(delta) >= {threshold:.4f}.")
+
+
+def _render_output_month_yield_change_block(
+    result: Phase1PipelineResult,
+    selected_row: pd.Series,
+    state_prefix: str,
+    case_quarter_basis: str,
+) -> None:
+    """Render yield-change pivots for selected output-quarter at output-month level."""
+
+    quarter_code_val = pd.to_numeric(pd.Series([selected_row.get("quarter_code")]), errors="coerce").iloc[0]
+    if pd.isna(quarter_code_val):
+        return
+    output_quarter = int(quarter_code_val)
+
+    run_meta = st.session_state.get("phase1_run_meta", {})
+    old_report_name_hint = str(run_meta.get("old_report_name", "old_report"))
+    new_report_name_hint = str(run_meta.get("new_report_name", "new_report"))
+    old_report_name, new_report_name = _resolve_report_names(
+        result.quarterly_grouped,
+        old_report_name_hint=old_report_name_hint,
+        new_report_name_hint=new_report_name_hint,
+    )
+    old_source_file = run_meta.get("old_source_file")
+    new_source_file = run_meta.get("new_source_file")
+    old_title = _extract_file_stem(old_source_file, old_report_name)
+    new_title = _extract_file_stem(new_source_file, new_report_name)
+
+    old_pivot, new_pivot, delta_pivot, yield_cols, month_col = _build_yield_change_pivots_for_output_month(
+        detail_df=result.canonical_detail,
+        old_report_name=old_report_name,
+        new_report_name=new_report_name,
+        output_quarter=output_quarter,
+        case_quarter_basis=case_quarter_basis,
+    )
+
+    basis_label = {
+        "soic_output_quarter": "SOIC",
+        "cowos_output_quarter": "COWOS",
+        "ivr_output_quarter": "IVR",
+    }.get(str(case_quarter_basis), "Output")
+
+    st.markdown(f"**Yield Change (Avg) by {basis_label} Output Monthly**")
+    st.caption(
+        f"Filter: {case_quarter_basis}={output_quarter}. "
+        f"Rows=(PSF, {month_col or 'output_month'}), Columns=yield and DPW/NDPW factors, Values=avg."
+    )
+
+    if old_pivot.empty and new_pivot.empty:
+        st.info("No yield rows found for this output quarter at output-month level.")
+        return
+
+    threshold = float(RCAConfig().yield_change_threshold_pct)
+    styles = pd.DataFrame("", index=new_pivot.index, columns=new_pivot.columns)
+    if not delta_pivot.empty:
+        change_mask = delta_pivot.abs() >= threshold
+        styles = styles.where(~change_mask, "background-color: #fff3e0")
+
+    old_display = _format_yield_display_df(old_pivot.reset_index(), yield_cols)
+    new_display = _format_yield_display_df(new_pivot.reset_index(), yield_cols)
+    delta_display = _format_yield_display_df(delta_pivot.reset_index(), yield_cols)
+
+    st.markdown(f"**{old_title} (Old Report)**")
+    st.dataframe(old_display, use_container_width=True)
+
+    st.markdown(f"**{new_title} (New Report)**")
+    try:
+        format_map = {col: "{:.4f}" for col in yield_cols if col in new_display.columns}
+        styled_new = new_display.style.format(format_map)
+        if yield_cols:
+            style_matrix = pd.DataFrame("", index=new_display.index, columns=new_display.columns)
+            styles_reset = styles.reset_index(drop=True)
+            for col in yield_cols:
+                if col in style_matrix.columns and col in styles_reset.columns:
+                    style_matrix[col] = styles_reset[col].values
             styled_new = styled_new.apply(lambda _: style_matrix, axis=None)
         st.dataframe(styled_new, use_container_width=True)
     except Exception:
@@ -1866,6 +2016,13 @@ def _render_rca_results_view(
                 state_prefix=state_prefix,
                 case_quarter_basis=case_basis_by_prefix.get(state_prefix, "soic_output_quarter"),
             )
+            if state_prefix == "soic":
+                _render_output_month_yield_change_block(
+                    result=result,
+                    selected_row=selected_row,
+                    state_prefix=state_prefix,
+                    case_quarter_basis=case_basis_by_prefix.get(state_prefix, "soic_output_quarter"),
+                )
         else:
             _render_ct_simulation_detail(
                 selected_row,

@@ -116,6 +116,42 @@ class TestRCARules(unittest.TestCase):
         self.assertEqual(str(out["secondary_driver_stage"]), "None")
         self.assertEqual(list(out["contribution_rank"]), ["Demand"])
 
+    def test_soic_mixed_ranking_ignores_detected_family_filter(self) -> None:
+        out = assign_primary_secondary_by_contribution(
+            classification={"detected_families": ["Yield", "CycleTime"], "final_driver_family": "Mixed"},
+            contribution={
+                "demand_contribution_soic_qty": 24.72,
+                "yield_contribution_soic_qty": -12.1,
+                "ct_shift_soic_qty": 19.3,
+            },
+            stage_hints={"Demand": "demand", "Yield": "SOIC", "CycleTime": "Board"},
+            config=RCAConfig(),
+            case_quarter_basis="soic_output_quarter",
+        )
+
+        self.assertEqual(str(out["primary_driver_family"]), "Demand")
+        self.assertEqual(str(out["secondary_driver_family"]), "CycleTime")
+        self.assertEqual(str(out["primary_driver_stage"]), "demand")
+        self.assertEqual(str(out["secondary_driver_stage"]), "Board")
+
+    def test_soic_mixed_secondary_not_synthesized_from_detected_when_zero(self) -> None:
+        out = assign_primary_secondary_by_contribution(
+            classification={"detected_families": ["Yield", "CycleTime"], "final_driver_family": "Mixed"},
+            contribution={
+                "demand_contribution_soic_qty": 20.0,
+                "yield_contribution_soic_qty": 0.0,
+                "ct_shift_soic_qty": 0.0,
+            },
+            stage_hints={"Demand": "demand", "Yield": "SOIC", "CycleTime": "Board"},
+            config=RCAConfig(),
+            case_quarter_basis="soic_output_quarter",
+        )
+
+        self.assertEqual(str(out["primary_driver_family"]), "Demand")
+        self.assertEqual(str(out["secondary_driver_family"]), "None")
+        self.assertEqual(str(out["secondary_driver_stage"]), "None")
+        self.assertEqual(list(out["contribution_rank"]), ["Demand"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -173,9 +173,10 @@ def assign_primary_secondary_by_contribution(
     detected_families = [str(x) for x in detected] if isinstance(detected, list) else []
     detected_families = [fam for fam in detected_families if fam in {"Demand", "Yield", "CycleTime"}]
     final_family = str(classification.get("final_driver_family", "") or "")
+    basis = str(case_quarter_basis or "").strip().lower()
 
     ranking_families = ["Demand", "Yield", "CycleTime"]
-    if final_family == "Mixed" and detected_families:
+    if final_family == "Mixed" and detected_families and basis != "soic_output_quarter":
         ranking_families = [fam for fam in ranking_families if fam in detected_families]
 
     magnitudes = _family_contribution_magnitudes(contribution, case_quarter_basis=case_quarter_basis)
@@ -205,7 +206,9 @@ def assign_primary_secondary_by_contribution(
 
     # When mixed rules detect multiple families but only one has measurable
     # quantity contribution, preserve the detected secondary family for RCA UX.
-    if secondary_family == "None" and len(detected_families) >= 2:
+    if secondary_family == "None" and len(detected_families) >= 2 and not (
+        final_family == "Mixed" and basis == "soic_output_quarter"
+    ):
         for fam in detected_families:
             if fam in {"Demand", "Yield", "CycleTime"} and fam != primary_family:
                 secondary_family = fam
