@@ -89,7 +89,16 @@ class TestRCAExplainFormatting(unittest.TestCase):
                     )
                 )
 
+    def test_shows_demand_residual_note_when_decomp_labeling_ignores_tiny_demand(self) -> None:
+        evidence = self._evidence("soic_output_quarter")
+        evidence["demand_delta_pct"] = 0.0
+        evidence["decomp_soic_demand_residual_ignored_by_quarter"] = {"202601": True}
+
+        explanation = build_explanation(psf="P1", quarter_code=202601, evidence=evidence)
+
+        self.assertIn("simulation residual", explanation)
+        self.assertIn("SOIC output quarter(s): 202601", explanation)
+
 
 if __name__ == "__main__":
     unittest.main()
-

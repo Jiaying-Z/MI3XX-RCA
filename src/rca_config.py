@@ -27,6 +27,8 @@ class RCAConfig:
     ct_change_threshold_weeks: float = 1.0
     timing_shift_match_threshold_pct: float = 0.05
     minor_contribution_threshold_qty: float = 0.01
+    # Treat demand as unchanged when absolute demand delta pct is within this epsilon.
+    demand_zero_epsilon_pct: float = 1e-9
     mixed_tie_tolerance: float = 0.01
     # Deprecated score-era thresholds retained for backward compatibility.
     mixed_driver_min_score: float = 0.55

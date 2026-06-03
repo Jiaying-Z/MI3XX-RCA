@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 from .rca_config import RCAConfig
-from .rca_signals import is_nan
+from .rca_signals import is_effective_zero_delta, is_nan
 
 
 def _material_demand_change(signals: dict[str, Any], config: RCAConfig) -> bool:
@@ -160,6 +160,7 @@ def assign_primary_secondary_by_contribution(
     stage_hints: dict[str, str | None],
     config: RCAConfig,
     case_quarter_basis: str | None = None,
+    demand_delta_pct: float | None = None,
 ) -> dict[str, Any]:
     """Assign primary/secondary families and stages by contribution magnitude.
 
@@ -174,8 +175,18 @@ def assign_primary_secondary_by_contribution(
     detected_families = [fam for fam in detected_families if fam in {"Demand", "Yield", "CycleTime"}]
     final_family = str(classification.get("final_driver_family", "") or "")
     basis = str(case_quarter_basis or "").strip().lower()
+    demand_zero_gate_applied = False
+    if demand_delta_pct is not None:
+        demand_zero_gate_applied = is_effective_zero_delta(
+            demand_delta_pct,
+            epsilon=float(getattr(config, "demand_zero_epsilon_pct", 1e-9)),
+        )
+    if demand_zero_gate_applied:
+        detected_families = [fam for fam in detected_families if fam != "Demand"]
+        if final_family == "Demand":
+            final_family = "None"
 
-    ranking_families = ["Demand", "Yield", "CycleTime"]
+    ranking_families = ["Yield", "CycleTime"] if demand_zero_gate_applied else ["Demand", "Yield", "CycleTime"]
     if final_family == "Mixed" and detected_families and basis != "soic_output_quarter":
         ranking_families = [fam for fam in ranking_families if fam in detected_families]
 
@@ -210,6 +221,8 @@ def assign_primary_secondary_by_contribution(
         final_family == "Mixed" and basis == "soic_output_quarter"
     ):
         for fam in detected_families:
+            if demand_zero_gate_applied and fam == "Demand":
+                continue
             if fam in {"Demand", "Yield", "CycleTime"} and fam != primary_family:
                 secondary_family = fam
                 break

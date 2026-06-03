@@ -1,0 +1,17 @@
+definition_version: 2
+
+entities:
+  mi_rca_streamlit:
+    type: streamlit
+    identifier:
+      name: MI_RCA_APP
+      database: SCO_DEV
+      schema: JZ
+    title: MI RCA Streamlit
+    main_file: app.py
+    query_warehouse: XSMALL_STREAMLIT_WH
+    stage: MI_RCA
+    artifacts:
+      - app.py
+      - environment.yml
+      - src/*.py

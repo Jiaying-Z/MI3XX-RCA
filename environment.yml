@@ -1,0 +1,9 @@
+name: mi_rca_streamlit
+channels:
+  - snowflake
+dependencies:
+  - python=3.11.*
+  - streamlit=1.35.*
+  - pandas=2.2.*
+  - numpy=1.26.*
+  - openpyxl=3.1.*

@@ -152,6 +152,44 @@ class TestRCARules(unittest.TestCase):
         self.assertEqual(str(out["secondary_driver_stage"]), "None")
         self.assertEqual(list(out["contribution_rank"]), ["Demand"])
 
+    def test_demand_is_ineligible_when_demand_delta_is_zero(self) -> None:
+        out = assign_primary_secondary_by_contribution(
+            classification={"detected_families": ["Demand", "Yield", "CycleTime"], "final_driver_family": "Mixed"},
+            contribution={
+                "demand_contribution_interposer_qty": 200.0,
+                "yield_contribution_interposer_qty": 6.0,
+                "ct_shift_interposer_qty": 4.0,
+            },
+            stage_hints={"Demand": "demand", "Yield": "TMP", "CycleTime": "CoWoS"},
+            config=RCAConfig(),
+            case_quarter_basis="cowos_output_quarter",
+            demand_delta_pct=0.0,
+        )
+
+        self.assertEqual(str(out["primary_driver_family"]), "Yield")
+        self.assertEqual(str(out["secondary_driver_family"]), "CycleTime")
+        self.assertEqual(str(out["primary_driver_stage"]), "TMP")
+        self.assertEqual(str(out["secondary_driver_stage"]), "CoWoS")
+
+    def test_zero_demand_gate_blocks_detected_demand_secondary_synthesis(self) -> None:
+        out = assign_primary_secondary_by_contribution(
+            classification={"detected_families": ["Demand", "Yield"], "final_driver_family": "Mixed"},
+            contribution={
+                "demand_contribution_interposer_qty": 12.0,
+                "yield_contribution_interposer_qty": 5.0,
+                "ct_shift_interposer_qty": 0.0,
+            },
+            stage_hints={"Demand": "demand", "Yield": "TMP", "CycleTime": "CoWoS"},
+            config=RCAConfig(),
+            case_quarter_basis="cowos_output_quarter",
+            demand_delta_pct=0.0,
+        )
+
+        self.assertEqual(str(out["primary_driver_family"]), "Yield")
+        self.assertEqual(str(out["secondary_driver_family"]), "None")
+        self.assertEqual(str(out["secondary_driver_stage"]), "None")
+        self.assertEqual(list(out["contribution_rank"]), ["Yield"])
+
 
 if __name__ == "__main__":
     unittest.main()

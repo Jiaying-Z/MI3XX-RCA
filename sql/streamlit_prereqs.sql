@@ -1,0 +1,19 @@
+-- Run this as a role with privilege-management rights (for example SECURITYADMIN),
+-- then deploy with role SCO_ADMIN_DEV.
+
+USE ROLE SCO_ADMIN_DEV;
+
+-- Deployment role access
+GRANT USAGE ON DATABASE SCO_DEV TO ROLE SCO_ADMIN_DEV;
+GRANT USAGE ON SCHEMA SCO_DEV.JZ TO ROLE SCO_ADMIN_DEV;
+
+--GRANT CREATE STREAMLIT ON SCHEMA SCO_DEV.JZ TO ROLE SCO_ADMIN_DEV;
+---GRANT USAGE ON WAREHOUSE XSAMLL_STREAMLIT_WH TO ROLE SCO_ADMIN_DEV;
+
+-- Stage access required for app artifact upload/deploy
+--GRANT READ, WRITE ON STAGE SCO_DEV.JZ.MI_RCA TO ROLE SCO_ADMIN_DEV;
+
+-- Optional: runtime execution privilege hardening
+-- GRANT OPERATE ON WAREHOUSE XSAMLL_STREAMLIT_WH TO ROLE SCO_ADMIN_DEV;
+
+

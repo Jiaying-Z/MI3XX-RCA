@@ -36,6 +36,13 @@ python3 -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
+## Snowflake Deploy
+
+- Snowflake deployment runbook: `docs/snowflake_deploy.md`
+- Snowflake CLI project config: `snowflake.yml`
+- Snowflake Streamlit dependencies: `environment.yml`
+- Required grants script: `sql/streamlit_prereqs.sql`
+
 ## Run Demo
 
 ```bash

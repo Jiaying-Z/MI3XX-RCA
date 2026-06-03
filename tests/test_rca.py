@@ -9,7 +9,12 @@ import unittest
 import pandas as pd
 
 from src.rca_config import RCAConfig
-from src.rca_engine import _classify_family_from_contribution_for_basis, run_rca_for_all_flagged_cases
+from src.rca_engine import (
+    _apply_zero_demand_gate_to_classification,
+    _build_decomposition_payload,
+    _classify_family_from_contribution_for_basis,
+    run_rca_for_all_flagged_cases,
+)
 from src.rca_rules import assign_primary_secondary_by_contribution
 
 
@@ -997,6 +1002,87 @@ class TestRCAEngine(unittest.TestCase):
         self.assertAlmostEqual(float(month_map[202604]["new_sim_no_yield_qty"]), 130.0, places=6)
         self.assertAlmostEqual(float(month_map[202610]["new_sim_no_yield_qty"]), 147.0, places=6)
 
+    def test_soic_slice_per_wafer_change_uses_old_baseline_in_yield_simulation(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row(
+                    "old_report",
+                    "P1YSL",
+                    202602,
+                    20260215,
+                    100.0,
+                    112.0,
+                    50.0,
+                    202604,
+                    202604,
+                    yield_soic_aggregated=0.90,
+                ),
+                self._row(
+                    "new_report",
+                    "P1YSL",
+                    202602,
+                    20260215,
+                    100.0,
+                    224.0,
+                    55.0,
+                    202604,
+                    202604,
+                    yield_soic_aggregated=0.90,
+                ),
+            ]
+        )
+        detail_df.loc[detail_df["report_name"] == "old_report", "slice_per_wafer"] = [1.0]
+        detail_df.loc[detail_df["report_name"] == "new_report", "slice_per_wafer"] = [2.0]
+        detail_df.loc[detail_df["report_name"] == "old_report", "soic_ndpw"] = [1.0]
+        detail_df.loc[detail_df["report_name"] == "new_report", "soic_ndpw"] = [1.0]
+        detail_df.loc[detail_df["report_name"] == "new_report", "cowos_required_qty"] = [100.0]
+        detail_df.loc[detail_df["report_name"] == "new_report", "soic_required_qty"] = [112.0]
+
+        comparison_df = self._comparison("P1YSL", 202602, 10.0, 11.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+            case_quarter_basis="soic_output_quarter",
+        )
+
+        row = out.iloc[0]
+        self.assertTrue(bool(row["yield_sim_enabled"]))
+        self.assertIn("slice_per_wafer", list(row["yield_sim_changed_fields"]))
+
+        soic_month_table = json.loads(str(row["yield_soic_month_table_json"]))
+        month_map = {int(x["output_month"]): x for x in soic_month_table}
+        self.assertIn(202604, month_map)
+        self.assertAlmostEqual(float(month_map[202604]["new_sim_no_yield_qty"]), 112.0, places=6)
+
+    def test_soic_slice_per_wafer_below_threshold_does_not_trigger_yield_simulation(self) -> None:
+        detail_df = pd.DataFrame(
+            [
+                self._row("old_report", "P1YSLT", 202602, 20260215, 100.0, 110.0, 55.0, 202604, 202604),
+                self._row("new_report", "P1YSLT", 202602, 20260215, 100.0, 111.0, 55.5, 202604, 202604),
+            ]
+        )
+        detail_df.loc[detail_df["report_name"] == "old_report", "slice_per_wafer"] = [1.0000]
+        detail_df.loc[detail_df["report_name"] == "new_report", "slice_per_wafer"] = [1.0040]
+
+        comparison_df = self._comparison("P1YSLT", 202602, 10.0, 11.0)
+
+        out = run_rca_for_all_flagged_cases(
+            detail_df=detail_df,
+            comparison_df=comparison_df,
+            old_report_name="old_report",
+            new_report_name="new_report",
+            config=RCAConfig(),
+            case_quarter_basis="soic_output_quarter",
+        )
+
+        row = out.iloc[0]
+        self.assertFalse(bool(row["yield_sim_enabled"]))
+        self.assertNotIn("slice_per_wafer", list(row["yield_sim_changed_fields"]))
+
     def test_cowos_yield_board_simulation_recomputes_full_chain(self) -> None:
         detail_df = pd.DataFrame(
             [
@@ -1658,13 +1744,255 @@ class TestRCAEngine(unittest.TestCase):
             top = str(item.get("top_contributor_family", ""))
 
             max_abs = max(demand_abs, ct_abs, yield_abs)
-            if abs(demand_abs - max_abs) <= 1e-9:
+            if max_abs <= 1e-9:
+                expected = "None"
+            elif abs(demand_abs - max_abs) <= 1e-9:
                 expected = "Demand"
             elif abs(ct_abs - max_abs) <= 1e-9:
                 expected = "CycleTime"
             else:
                 expected = "Yield"
             self.assertEqual(top, expected)
+
+    def test_decomposition_top_contributor_is_none_when_all_drivers_are_zero(self) -> None:
+        ct_shift = {
+            "ct_soic_month_table": [
+                {
+                    "output_month": 202604,
+                    "old_qty": 100.0,
+                    "new_actual_qty": 100.0,
+                    "new_sim_no_ct_qty": 100.0,
+                    "ct_driven_qty": 0.0,
+                }
+            ],
+            "ct_cowos_month_table": [],
+            "ct_ivr_month_table": [],
+            "simulation_window_mode": "adjacent",
+        }
+        yield_sim = {
+            "yield_sim_enabled": True,
+            "yield_soic_month_table_ct_aligned": [
+                {"output_month": 202604, "new_sim_no_yield_qty": 100.0}
+            ],
+            "yield_cowos_month_table_ct_aligned": [],
+            "yield_ivr_month_table_ct_aligned": [],
+        }
+        payload = _build_decomposition_payload(
+            ct_shift,
+            yield_sim,
+            selected_case_quarter=202602,
+            demand_delta_pct=0.0,
+            minor_demand_threshold=0.01,
+        )
+
+        quarter_table = payload.get("decomp_soic_quarter_table", [])
+        self.assertTrue(isinstance(quarter_table, list))
+        self.assertEqual(len(quarter_table), 1)
+        item = quarter_table[0]
+        self.assertAlmostEqual(float(item.get("demand_driven_qty", 0.0)), 0.0, places=9)
+        self.assertAlmostEqual(float(item.get("ct_driven_qty", 0.0)), 0.0, places=9)
+        self.assertAlmostEqual(float(item.get("yield_driven_qty", 0.0)), 0.0, places=9)
+        self.assertEqual(str(item.get("top_contributor_family")), "None")
+
+        top_map = payload.get("decomp_soic_top_contributor_by_quarter", {})
+        self.assertEqual(top_map.get("202602"), "None")
+        ignored_map = payload.get("decomp_soic_demand_residual_ignored_by_quarter", {})
+        self.assertEqual(ignored_map, {})
+
+    def test_decomposition_reallocates_all_demand_residual_to_yield_when_zero_demand_and_zero_ct(self) -> None:
+        ct_shift = {
+            "ct_soic_month_table": [
+                {
+                    "output_month": 202604,
+                    "old_qty": 100.0,
+                    "new_actual_qty": 100.0,
+                    "new_sim_no_ct_qty": 100.0,
+                    "ct_driven_qty": 0.0,
+                }
+            ],
+            "ct_cowos_month_table": [],
+            "ct_ivr_month_table": [],
+            "simulation_window_mode": "adjacent",
+        }
+        yield_sim = {
+            "yield_sim_enabled": True,
+            "yield_soic_month_table_ct_aligned": [
+                {"output_month": 202604, "new_sim_no_yield_qty": 99.76811594202899}
+            ],
+            "yield_cowos_month_table_ct_aligned": [],
+            "yield_ivr_month_table_ct_aligned": [],
+        }
+        payload = _build_decomposition_payload(
+            ct_shift,
+            yield_sim,
+            selected_case_quarter=202602,
+            demand_delta_pct=0.0,
+            minor_demand_threshold=0.01,
+        )
+
+        quarter_table = payload.get("decomp_soic_quarter_table", [])
+        self.assertEqual(len(quarter_table), 1)
+        item = quarter_table[0]
+        # Full residual is reallocated from demand to yield at month level.
+        self.assertAlmostEqual(float(item.get("demand_driven_qty", 0.0)), 0.0, places=9)
+        self.assertAlmostEqual(float(item.get("ct_driven_qty", 0.0)), 0.0, places=9)
+        self.assertAlmostEqual(float(item.get("yield_driven_qty", 0.0)), 0.0, places=9)
+        self.assertEqual(str(item.get("top_contributor_family")), "None")
+
+        ignored_map = payload.get("decomp_soic_demand_residual_ignored_by_quarter", {})
+        self.assertEqual(ignored_map, {})
+
+    def test_decomposition_does_not_reallocate_when_yield_sim_row_missing(self) -> None:
+        ct_shift = {
+            "ct_soic_month_table": [
+                {
+                    "output_month": 202604,
+                    "old_qty": 100.0,
+                    "new_actual_qty": 120.0,
+                    "new_sim_no_ct_qty": 120.0,
+                    "ct_driven_qty": 0.0,
+                }
+            ],
+            "ct_cowos_month_table": [],
+            "ct_ivr_month_table": [],
+            "simulation_window_mode": "adjacent",
+        }
+        yield_sim = {
+            "yield_sim_enabled": True,
+            "yield_soic_month_table_ct_aligned": [],
+            "yield_cowos_month_table_ct_aligned": [],
+            "yield_ivr_month_table_ct_aligned": [],
+        }
+        payload = _build_decomposition_payload(
+            ct_shift,
+            yield_sim,
+            selected_case_quarter=202602,
+            demand_delta_pct=0.0,
+            minor_demand_threshold=0.01,
+        )
+
+        quarter_table = payload.get("decomp_soic_quarter_table", [])
+        self.assertEqual(len(quarter_table), 1)
+        item = quarter_table[0]
+        self.assertAlmostEqual(float(item.get("demand_driven_qty", 0.0)), 20.0, places=9)
+        self.assertAlmostEqual(float(item.get("ct_driven_qty", 0.0)), 0.0, places=9)
+        self.assertAlmostEqual(float(item.get("yield_driven_qty", 0.0)), 0.0, places=9)
+
+    def test_decomposition_does_not_reallocate_tiny_residual_when_ct_nonzero(self) -> None:
+        ct_shift = {
+            "ct_soic_month_table": [
+                {
+                    "output_month": 202604,
+                    "old_qty": 100.0,
+                    "new_actual_qty": 100.0,
+                    "new_sim_no_ct_qty": 99.995,
+                    "ct_driven_qty": 0.005,
+                }
+            ],
+            "ct_cowos_month_table": [],
+            "ct_ivr_month_table": [],
+            "simulation_window_mode": "adjacent",
+        }
+        yield_sim = {
+            "yield_sim_enabled": True,
+            "yield_soic_month_table_ct_aligned": [
+                {"output_month": 202604, "new_sim_no_yield_qty": 99.99}
+            ],
+            "yield_cowos_month_table_ct_aligned": [],
+            "yield_ivr_month_table_ct_aligned": [],
+        }
+        payload = _build_decomposition_payload(
+            ct_shift,
+            yield_sim,
+            selected_case_quarter=202602,
+            demand_delta_pct=0.0,
+            minor_demand_threshold=0.01,
+        )
+
+        quarter_table = payload.get("decomp_soic_quarter_table", [])
+        self.assertEqual(len(quarter_table), 1)
+        item = quarter_table[0]
+        self.assertAlmostEqual(float(item.get("demand_driven_qty", 0.0)), -0.01, places=9)
+        self.assertAlmostEqual(float(item.get("ct_driven_qty", 0.0)), 0.005, places=9)
+        self.assertAlmostEqual(float(item.get("yield_driven_qty", 0.0)), 0.005, places=9)
+
+    def test_decomposition_does_not_ignore_tiny_demand_residual_when_demand_delta_nonzero(self) -> None:
+        ct_shift = {
+            "ct_soic_month_table": [
+                {
+                    "output_month": 202604,
+                    "old_qty": 100.0,
+                    "new_actual_qty": 100.0,
+                    "new_sim_no_ct_qty": 100.0,
+                    "ct_driven_qty": 0.0,
+                }
+            ],
+            "ct_cowos_month_table": [],
+            "ct_ivr_month_table": [],
+            "simulation_window_mode": "adjacent",
+        }
+        yield_sim = {
+            "yield_sim_enabled": True,
+            "yield_soic_month_table_ct_aligned": [
+                {"output_month": 202604, "new_sim_no_yield_qty": 99.995}
+            ],
+            "yield_cowos_month_table_ct_aligned": [],
+            "yield_ivr_month_table_ct_aligned": [],
+        }
+        payload = _build_decomposition_payload(
+            ct_shift,
+            yield_sim,
+            selected_case_quarter=202602,
+            demand_delta_pct=0.01,
+            minor_demand_threshold=0.01,
+        )
+
+        quarter_table = payload.get("decomp_soic_quarter_table", [])
+        self.assertEqual(len(quarter_table), 1)
+        item = quarter_table[0]
+        self.assertEqual(str(item.get("top_contributor_family")), "Demand")
+        ignored_map = payload.get("decomp_soic_demand_residual_ignored_by_quarter", {})
+        self.assertEqual(ignored_map, {})
+
+    def test_decomposition_excludes_demand_top_family_when_demand_delta_is_zero(self) -> None:
+        ct_shift = {
+            "ct_soic_month_table": [
+                {
+                    "output_month": 202604,
+                    "old_qty": 100.0,
+                    "new_actual_qty": 120.0,
+                    "new_sim_no_ct_qty": 120.0,
+                    "ct_driven_qty": 0.0,
+                }
+            ],
+            "ct_cowos_month_table": [],
+            "ct_ivr_month_table": [],
+            "simulation_window_mode": "adjacent",
+        }
+        yield_sim = {
+            "yield_sim_enabled": True,
+            "yield_soic_month_table_ct_aligned": [
+                {"output_month": 202604, "new_sim_no_yield_qty": 120.0}
+            ],
+            "yield_cowos_month_table_ct_aligned": [],
+            "yield_ivr_month_table_ct_aligned": [],
+        }
+        payload = _build_decomposition_payload(
+            ct_shift,
+            yield_sim,
+            selected_case_quarter=202602,
+            demand_delta_pct=0.0,
+            minor_demand_threshold=0.01,
+        )
+
+        quarter_table = payload.get("decomp_soic_quarter_table", [])
+        self.assertEqual(len(quarter_table), 1)
+        item = quarter_table[0]
+        self.assertAlmostEqual(float(item.get("demand_driven_qty", 0.0)), 20.0, places=9)
+        self.assertEqual(str(item.get("top_contributor_family")), "None")
+
+        ignored_map = payload.get("decomp_soic_demand_residual_ignored_by_quarter", {})
+        self.assertEqual(ignored_map.get("202602"), True)
 
     def test_cps_ubump_ct_change_impacts_soic_only(self) -> None:
         detail_df = pd.DataFrame(
@@ -2036,6 +2364,22 @@ class TestRCAEngine(unittest.TestCase):
 
         self.assertIsNotNone(out)
         assert out is not None
+        self.assertEqual(str(out["final_driver_family"]), "None")
+        self.assertEqual(list(out["detected_families"]), [])
+
+    def test_zero_demand_gate_rebuilds_classification_without_demand(self) -> None:
+        out = _apply_zero_demand_gate_to_classification(
+            {"detected_families": ["Demand", "Yield", "CycleTime"], "final_driver_family": "Mixed"}
+        )
+
+        self.assertEqual(str(out["final_driver_family"]), "Mixed")
+        self.assertEqual(list(out["detected_families"]), ["Yield", "CycleTime"])
+
+    def test_zero_demand_gate_returns_none_when_demand_only_detected(self) -> None:
+        out = _apply_zero_demand_gate_to_classification(
+            {"detected_families": ["Demand"], "final_driver_family": "Demand"}
+        )
+
         self.assertEqual(str(out["final_driver_family"]), "None")
         self.assertEqual(list(out["detected_families"]), [])
 

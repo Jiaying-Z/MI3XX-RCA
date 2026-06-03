@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .rca_config import RCAConfig
-from .rca_signals import is_nan, safe_abs_delta
+from .rca_signals import is_effective_zero_demand_change, is_nan, safe_abs_delta
 
 
 def _safe_ratio(numerator: float, denominator: float) -> float:
@@ -299,6 +299,23 @@ def quantify_total_contributions(
             if not source_fallback_reason:
                 source_fallback_reason = "missing_decomp_ivr_quarter_table"
 
+    demand_zero_gate_applied = is_effective_zero_demand_change(
+        signals,
+        epsilon_pct=float(getattr(config, "demand_zero_epsilon_pct", 1e-9)),
+    )
+    if demand_zero_gate_applied:
+        # Under zero demand change, re-attribute residual demand contribution
+        # back into yield so Demand cannot be selected from simulation noise.
+        demand_soic = 0.0 if is_nan(demand_contribution_soic) else float(demand_contribution_soic)
+        demand_interposer = 0.0 if is_nan(demand_contribution_interposer) else float(demand_contribution_interposer)
+        demand_ivr = 0.0 if is_nan(demand_contribution_ivr) else float(demand_contribution_ivr)
+        yield_contribution_soic = float(yield_contribution_soic) + demand_soic
+        yield_contribution_interposer = float(yield_contribution_interposer) + demand_interposer
+        yield_contribution_ivr = float(yield_contribution_ivr) + demand_ivr
+        demand_contribution_soic = 0.0
+        demand_contribution_interposer = 0.0
+        demand_contribution_ivr = 0.0
+
     return {
         "total_soic_qty_delta": float(total_soic_delta),
         "total_interposer_qty_delta": float(total_interposer_delta),
@@ -320,6 +337,7 @@ def quantify_total_contributions(
         "contribution_source_quarter": source_quarter,
         "contribution_source_fallback_used": bool(source_fallback_used),
         "contribution_source_fallback_reason": source_fallback_reason,
+        "demand_zero_gate_applied": bool(demand_zero_gate_applied),
     }
 
 

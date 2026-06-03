@@ -94,6 +94,74 @@ def _sorted_numeric_columns(columns: list[object]) -> list[object]:
     return [x[1] for x in numeric_cols] + other_cols
 
 
+_CODE_LIKE_COLUMNS: set[str] = {
+    "quarter_code",
+    "quarter_min",
+    "quarter_max",
+    "month_code",
+    "month_min",
+    "month_max",
+    "week_code",
+    "week_seq",
+    "soic_out_month",
+    "cowos_out_month",
+    "ivr_out_month",
+    "soic_out_quarter",
+    "cowos_out_quarter",
+    "ivr_out_quarter",
+    "output_month",
+    "output_quarter",
+}
+
+
+def _is_code_like_column_name(col: object) -> bool:
+    text = str(col)
+    if text in _CODE_LIKE_COLUMNS:
+        return True
+    try:
+        value = int(text)
+    except (TypeError, ValueError):
+        return False
+    # Dynamic pivot headers (YYYYMM / YYYYQQ) should render as plain codes.
+    return 10000 <= value <= 999999
+
+
+def _format_code_value(value: Any) -> str:
+    num = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+    if pd.isna(num):
+        return ""
+    return f"{int(num)}"
+
+
+def _build_code_column_config(df: pd.DataFrame) -> dict[object, Any]:
+    out: dict[object, Any] = {}
+    for col in df.columns:
+        if _is_code_like_column_name(col):
+            out[col] = st.column_config.NumberColumn(str(col), format="%d")
+    return out
+
+
+def _build_code_style_formatters(df: pd.DataFrame) -> dict[object, Any]:
+    return {col: _format_code_value for col in df.columns if _is_code_like_column_name(col)}
+
+
+def _show_dataframe(data: Any, *, use_container_width: bool = True, **kwargs: Any) -> None:
+    """Render dataframe with code-column display config to avoid thousand separators."""
+
+    if isinstance(data, pd.DataFrame):
+        auto_config = _build_code_column_config(data)
+        user_config = kwargs.pop("column_config", None)
+        if isinstance(user_config, dict):
+            auto_config = {**auto_config, **user_config}
+        elif user_config is not None:
+            auto_config = user_config
+        if auto_config:
+            kwargs["column_config"] = auto_config
+        st.dataframe(data, use_container_width=use_container_width, **kwargs)
+        return
+    st.dataframe(data, use_container_width=use_container_width, **kwargs)
+
+
 def _extract_file_stem(file_name: str | None, fallback: str) -> str:
     if not file_name:
         return fallback
@@ -749,7 +817,7 @@ def _render_ct_simulation_detail(
     if include_stage_snapshot:
         if not stage_df.empty:
             st.markdown("CT Stage Snapshot")
-            st.dataframe(stage_df, use_container_width=True)
+            _show_dataframe(stage_df, use_container_width=True)
         else:
             st.info("No CT simulation stage snapshot for this case.")
 
@@ -763,41 +831,41 @@ def _render_ct_simulation_detail(
     if include_output_simulation:
         if focus_mode == "soic":
             st.markdown("SOIC Output-Month Simulation")
-            st.dataframe(soic_month_df, use_container_width=True)
+            _show_dataframe(soic_month_df, use_container_width=True)
             st.markdown("SOIC Output-Quarter Rollup")
-            st.dataframe(soic_quarter_df, use_container_width=True)
+            _show_dataframe(soic_quarter_df, use_container_width=True)
         elif focus_mode == "cowos":
             st.markdown("COWOS Output-Month Simulation")
-            st.dataframe(cowos_month_df, use_container_width=True)
+            _show_dataframe(cowos_month_df, use_container_width=True)
             st.markdown("COWOS Output-Quarter Rollup")
-            st.dataframe(cowos_quarter_df, use_container_width=True)
+            _show_dataframe(cowos_quarter_df, use_container_width=True)
         elif focus_mode == "ivr":
             st.markdown("IVR Output-Month Simulation")
-            st.dataframe(ivr_month_df, use_container_width=True)
+            _show_dataframe(ivr_month_df, use_container_width=True)
             st.markdown("IVR Output-Quarter Rollup")
-            st.dataframe(ivr_quarter_df, use_container_width=True)
+            _show_dataframe(ivr_quarter_df, use_container_width=True)
         else:
             c1, c2, c3 = st.columns(3)
             with c1:
                 st.markdown("SOIC Output-Month Simulation")
-                st.dataframe(soic_month_df, use_container_width=True)
+                _show_dataframe(soic_month_df, use_container_width=True)
             with c2:
                 st.markdown("COWOS Output-Month Simulation")
-                st.dataframe(cowos_month_df, use_container_width=True)
+                _show_dataframe(cowos_month_df, use_container_width=True)
             with c3:
                 st.markdown("IVR Output-Month Simulation")
-                st.dataframe(ivr_month_df, use_container_width=True)
+                _show_dataframe(ivr_month_df, use_container_width=True)
 
             q1, q2, q3 = st.columns(3)
             with q1:
                 st.markdown("SOIC Output-Quarter Rollup")
-                st.dataframe(soic_quarter_df, use_container_width=True)
+                _show_dataframe(soic_quarter_df, use_container_width=True)
             with q2:
                 st.markdown("COWOS Output-Quarter Rollup")
-                st.dataframe(cowos_quarter_df, use_container_width=True)
+                _show_dataframe(cowos_quarter_df, use_container_width=True)
             with q3:
                 st.markdown("IVR Output-Quarter Rollup")
-                st.dataframe(ivr_quarter_df, use_container_width=True)
+                _show_dataframe(ivr_quarter_df, use_container_width=True)
 
         if st.checkbox(
             "Show row-level CT simulation sample",
@@ -808,7 +876,7 @@ def _render_ct_simulation_detail(
             if row_sample_df.empty:
                 st.info("No row-level simulation sample available.")
             else:
-                st.dataframe(row_sample_df, use_container_width=True)
+                _show_dataframe(row_sample_df, use_container_width=True)
 
         if focus_mode == "all":
             st.markdown("Calculation Logic")
@@ -892,41 +960,41 @@ def _render_yield_simulation_detail(
 
     if focus_mode == "soic":
         st.markdown("SOIC Output-Month (Yield No-Change)")
-        st.dataframe(soic_month_df, use_container_width=True)
+        _show_dataframe(soic_month_df, use_container_width=True)
         st.markdown("SOIC Output-Quarter Rollup (Yield No-Change)")
-        st.dataframe(soic_quarter_df, use_container_width=True)
+        _show_dataframe(soic_quarter_df, use_container_width=True)
     elif focus_mode == "cowos":
         st.markdown("COWOS Output-Month (Yield No-Change)")
-        st.dataframe(cowos_month_df, use_container_width=True)
+        _show_dataframe(cowos_month_df, use_container_width=True)
         st.markdown("COWOS Output-Quarter Rollup (Yield No-Change)")
-        st.dataframe(cowos_quarter_df, use_container_width=True)
+        _show_dataframe(cowos_quarter_df, use_container_width=True)
     elif focus_mode == "ivr":
         st.markdown("IVR Output-Month (Yield No-Change)")
-        st.dataframe(ivr_month_df, use_container_width=True)
+        _show_dataframe(ivr_month_df, use_container_width=True)
         st.markdown("IVR Output-Quarter Rollup (Yield No-Change)")
-        st.dataframe(ivr_quarter_df, use_container_width=True)
+        _show_dataframe(ivr_quarter_df, use_container_width=True)
     else:
         c1, c2, c3 = st.columns(3)
         with c1:
             st.markdown("SOIC Output-Month (Yield No-Change)")
-            st.dataframe(soic_month_df, use_container_width=True)
+            _show_dataframe(soic_month_df, use_container_width=True)
         with c2:
             st.markdown("COWOS Output-Month (Yield No-Change)")
-            st.dataframe(cowos_month_df, use_container_width=True)
+            _show_dataframe(cowos_month_df, use_container_width=True)
         with c3:
             st.markdown("IVR Output-Month (Yield No-Change)")
-            st.dataframe(ivr_month_df, use_container_width=True)
+            _show_dataframe(ivr_month_df, use_container_width=True)
 
         q1, q2, q3 = st.columns(3)
         with q1:
             st.markdown("SOIC Output-Quarter Rollup (Yield No-Change)")
-            st.dataframe(soic_quarter_df, use_container_width=True)
+            _show_dataframe(soic_quarter_df, use_container_width=True)
         with q2:
             st.markdown("COWOS Output-Quarter Rollup (Yield No-Change)")
-            st.dataframe(cowos_quarter_df, use_container_width=True)
+            _show_dataframe(cowos_quarter_df, use_container_width=True)
         with q3:
             st.markdown("IVR Output-Quarter Rollup (Yield No-Change)")
-            st.dataframe(ivr_quarter_df, use_container_width=True)
+            _show_dataframe(ivr_quarter_df, use_container_width=True)
 
     if st.checkbox(
         "Show row-level Yield simulation sample",
@@ -937,7 +1005,7 @@ def _render_yield_simulation_detail(
         if row_sample_df.empty:
             st.info("No row-level yield simulation sample available.")
         else:
-            st.dataframe(row_sample_df, use_container_width=True)
+            _show_dataframe(row_sample_df, use_container_width=True)
 
     warnings_payload = _parse_json_payload(case_row.get("yield_sim_warnings_json"), [])
     if isinstance(warnings_payload, list) and warnings_payload:
@@ -1065,41 +1133,41 @@ def _render_decomposition_detail(
 
     if focus_mode == "soic":
         st.markdown("SOIC Output-Month Decomposition")
-        st.dataframe(soic_month_df, use_container_width=True)
+        _show_dataframe(soic_month_df, use_container_width=True)
         st.markdown("SOIC Output-Quarter Decomposition")
-        st.dataframe(soic_quarter_df, use_container_width=True)
+        _show_dataframe(soic_quarter_df, use_container_width=True)
     elif focus_mode == "cowos":
         st.markdown("COWOS Output-Month Decomposition")
-        st.dataframe(cowos_month_df, use_container_width=True)
+        _show_dataframe(cowos_month_df, use_container_width=True)
         st.markdown("COWOS Output-Quarter Decomposition")
-        st.dataframe(cowos_quarter_df, use_container_width=True)
+        _show_dataframe(cowos_quarter_df, use_container_width=True)
     elif focus_mode == "ivr":
         st.markdown("IVR Output-Month Decomposition")
-        st.dataframe(ivr_month_df, use_container_width=True)
+        _show_dataframe(ivr_month_df, use_container_width=True)
         st.markdown("IVR Output-Quarter Decomposition")
-        st.dataframe(ivr_quarter_df, use_container_width=True)
+        _show_dataframe(ivr_quarter_df, use_container_width=True)
     else:
         c1, c2, c3 = st.columns(3)
         with c1:
             st.markdown("SOIC Output-Month Decomposition")
-            st.dataframe(soic_month_df, use_container_width=True)
+            _show_dataframe(soic_month_df, use_container_width=True)
         with c2:
             st.markdown("COWOS Output-Month Decomposition")
-            st.dataframe(cowos_month_df, use_container_width=True)
+            _show_dataframe(cowos_month_df, use_container_width=True)
         with c3:
             st.markdown("IVR Output-Month Decomposition")
-            st.dataframe(ivr_month_df, use_container_width=True)
+            _show_dataframe(ivr_month_df, use_container_width=True)
 
         q1, q2, q3 = st.columns(3)
         with q1:
             st.markdown("SOIC Output-Quarter Decomposition")
-            st.dataframe(soic_quarter_df, use_container_width=True)
+            _show_dataframe(soic_quarter_df, use_container_width=True)
         with q2:
             st.markdown("COWOS Output-Quarter Decomposition")
-            st.dataframe(cowos_quarter_df, use_container_width=True)
+            _show_dataframe(cowos_quarter_df, use_container_width=True)
         with q3:
             st.markdown("IVR Output-Quarter Decomposition")
-            st.dataframe(ivr_quarter_df, use_container_width=True)
+            _show_dataframe(ivr_quarter_df, use_container_width=True)
 
     if focus_mode == "soic":
         st.caption(f"Top contributor by SOIC output quarter: {soic_top}")
@@ -1179,7 +1247,7 @@ def _render_ingestion_summary(result: Phase1PipelineResult) -> None:
 
     st.subheader("Ingestion Summary")
     summary_df = pd.DataFrame(result.ingestion_summaries)
-    st.dataframe(summary_df, use_container_width=True)
+    _show_dataframe(summary_df, use_container_width=True)
     st.download_button(
         "Download ingestion summary CSV",
         data=_df_to_csv_bytes(summary_df),
@@ -1198,7 +1266,7 @@ def _render_dataframe_block(
     """Render a DataFrame plus download button."""
 
     st.markdown(f"**{title}**")
-    st.dataframe(df, use_container_width=True)
+    _show_dataframe(df, use_container_width=True)
     st.download_button(
         label=f"Download {title} CSV",
         data=_df_to_csv_bytes(df),
@@ -1244,15 +1312,16 @@ def _render_comparison_block(
         "delta_abs": "{:.0f}",
         "delta_pct": "{:.2%}",
     }
+    style_formatters = {**_build_code_style_formatters(view_df), **formatters}
 
     try:
-        styled = view_df.style.format(formatters).apply(
+        styled = view_df.style.format(style_formatters).apply(
             lambda row: ["background-color: #fff3e0" if bool(row.get("flag_gt_5pct", False)) else "" for _ in row],
             axis=1,
         )
-        st.dataframe(styled, use_container_width=True)
+        _show_dataframe(styled, use_container_width=True)
     except Exception:
-        st.dataframe(view_df, use_container_width=True)
+        _show_dataframe(view_df, use_container_width=True)
 
     st.download_button(
         "Download comparison CSV",
@@ -1678,24 +1747,25 @@ def _render_output_quarter_yield_change_block(
     delta_display = _format_yield_display_df(delta_pivot.reset_index(), yield_cols)
 
     st.markdown(f"**{old_title} (Old Report)**")
-    st.dataframe(old_display, use_container_width=True)
+    _show_dataframe(old_display, use_container_width=True)
 
     st.markdown(f"**{new_title} (New Report)**")
     try:
         format_map = {col: "{:.4f}" for col in yield_cols if col in new_display.columns}
-        styled_new = new_display.style.format(format_map)
+        style_format_map = {**_build_code_style_formatters(new_display), **format_map}
+        styled_new = new_display.style.format(style_format_map)
         if yield_cols:
             style_matrix = pd.DataFrame("", index=new_display.index, columns=new_display.columns)
             for col in yield_cols:
                 if col in style_matrix.columns and col in styles.columns:
                     style_matrix[col] = styles[col].values
             styled_new = styled_new.apply(lambda _: style_matrix, axis=None)
-        st.dataframe(styled_new, use_container_width=True)
+        _show_dataframe(styled_new, use_container_width=True)
     except Exception:
-        st.dataframe(new_display, use_container_width=True)
+        _show_dataframe(new_display, use_container_width=True)
 
     st.markdown("**Delta (New - Old)**")
-    st.dataframe(delta_display, use_container_width=True)
+    _show_dataframe(delta_display, use_container_width=True)
     st.caption(f"Highlighted cells in New Report where abs(delta) >= {threshold:.4f}.")
 
 
@@ -1760,12 +1830,13 @@ def _render_output_month_yield_change_block(
     delta_display = _format_yield_display_df(delta_pivot.reset_index(), yield_cols)
 
     st.markdown(f"**{old_title} (Old Report)**")
-    st.dataframe(old_display, use_container_width=True)
+    _show_dataframe(old_display, use_container_width=True)
 
     st.markdown(f"**{new_title} (New Report)**")
     try:
         format_map = {col: "{:.4f}" for col in yield_cols if col in new_display.columns}
-        styled_new = new_display.style.format(format_map)
+        style_format_map = {**_build_code_style_formatters(new_display), **format_map}
+        styled_new = new_display.style.format(style_format_map)
         if yield_cols:
             style_matrix = pd.DataFrame("", index=new_display.index, columns=new_display.columns)
             styles_reset = styles.reset_index(drop=True)
@@ -1773,12 +1844,12 @@ def _render_output_month_yield_change_block(
                 if col in style_matrix.columns and col in styles_reset.columns:
                     style_matrix[col] = styles_reset[col].values
             styled_new = styled_new.apply(lambda _: style_matrix, axis=None)
-        st.dataframe(styled_new, use_container_width=True)
+        _show_dataframe(styled_new, use_container_width=True)
     except Exception:
-        st.dataframe(new_display, use_container_width=True)
+        _show_dataframe(new_display, use_container_width=True)
 
     st.markdown("**Delta (New - Old)**")
-    st.dataframe(delta_display, use_container_width=True)
+    _show_dataframe(delta_display, use_container_width=True)
     st.caption(f"Highlighted cells in New Report where abs(delta) >= {threshold:.4f}.")
 
 
@@ -1928,7 +1999,7 @@ def _render_rca_results_view(
                 "COWOS decomposition in both Adjacent and Full history windows. "
                 f"Fallback rows: {fallback_count}."
             )
-    st.dataframe(view_df.loc[:, key_cols + [c for c in view_df.columns if c not in key_cols]], use_container_width=True)
+    _show_dataframe(view_df.loc[:, key_cols + [c for c in view_df.columns if c not in key_cols]], use_container_width=True)
 
     st.download_button(
         "Download RCA evidence CSV",

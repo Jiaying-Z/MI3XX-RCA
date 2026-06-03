@@ -62,6 +62,37 @@ def safe_abs_delta(old_value: float, new_value: float) -> float:
     return float(new_value) - float(old_value)
 
 
+def is_effective_zero_delta(value: Any, epsilon: float = 1e-9) -> bool:
+    """Return True when a scalar delta is effectively zero within epsilon."""
+
+    if is_nan(value):
+        return False
+    return abs(float(value)) <= max(float(epsilon), 0.0)
+
+
+def is_effective_zero_demand_change(
+    signals: dict[str, Any],
+    *,
+    epsilon_pct: float = 1e-9,
+    epsilon_abs: float = 1e-9,
+) -> bool:
+    """Return True when demand change is effectively zero.
+
+    Prefer percentage delta when available; fallback to absolute old/new diff
+    to handle explicit 0->0 cases where percentage may be unavailable.
+    """
+
+    demand_delta_pct = signals.get("demand_delta_pct", float("nan"))
+    if is_effective_zero_delta(demand_delta_pct, epsilon=epsilon_pct):
+        return True
+
+    old_demand = signals.get("old_demand", float("nan"))
+    new_demand = signals.get("new_demand", float("nan"))
+    if is_nan(old_demand) or is_nan(new_demand):
+        return False
+    return abs(float(new_demand) - float(old_demand)) <= max(float(epsilon_abs), 0.0)
+
+
 def _is_material_pct(value: float, threshold: float) -> bool:
     return (not is_nan(value)) and abs(float(value)) >= threshold
 

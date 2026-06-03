@@ -26,7 +26,12 @@ from .rca_rules import (
     detect_demand_driver,
     detect_yield_driver,
 )
-from .rca_signals import compute_all_signals, safe_abs_delta, safe_pct_delta
+from .rca_signals import (
+    compute_all_signals,
+    is_effective_zero_demand_change,
+    safe_abs_delta,
+    safe_pct_delta,
+)
 from .rca_types import RCACaseKey, RCAResult
 from .rca_yield import compare_weekly_yields, simulate_yield_no_change
 
@@ -176,6 +181,16 @@ def _clean_decomp_value(value: float) -> float:
     return v
 
 
+def _abs_or_zero(value: Any) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if (not math.isfinite(num)) or pd.isna(num):
+        return 0.0
+    return abs(num)
+
+
 def _coerce_records_df(records: Any) -> pd.DataFrame:
     if isinstance(records, list) and records and all(isinstance(x, dict) for x in records):
         return pd.DataFrame(records)
@@ -191,28 +206,86 @@ def _month_to_quarter(month_code: int) -> int | None:
     return int(year * 100 + ((month - 1) // 3 + 1))
 
 
-def _select_top_family(
+def _select_top_family_with_demand_residual_guard(
     demand_driven_qty: float,
     ct_driven_qty: float,
     yield_driven_qty: float,
-) -> str:
-    # Deterministic tie-break precedence requested for decomposition:
-    # Demand > CycleTime > Yield.
+    *,
+    demand_delta_pct: float,
+    minor_demand_threshold: float,
+    demand_zero_epsilon_pct: float = _DECOMP_FLOAT_EPS,
+) -> tuple[str, bool]:
+    demand_abs = _abs_or_zero(demand_driven_qty)
+    ct_abs = _abs_or_zero(ct_driven_qty)
+    yield_abs = _abs_or_zero(yield_driven_qty)
+    demand_delta_abs = _abs_or_zero(demand_delta_pct)
+
+    demand_score = demand_abs
+    suppressed = False
+    _ = minor_demand_threshold  # kept for backward-compatible function signature.
+    demand_zero_eps = max(_DECOMP_FLOAT_EPS, _abs_or_zero(demand_zero_epsilon_pct))
+    if demand_delta_abs <= demand_zero_eps and demand_abs > _DECOMP_FLOAT_EPS:
+        demand_score = 0.0
+        suppressed = True
+
     ranking = [
-        ("Demand", abs(float(demand_driven_qty))),
-        ("CycleTime", abs(float(ct_driven_qty))),
-        ("Yield", abs(float(yield_driven_qty))),
+        ("Demand", demand_score),
+        ("CycleTime", ct_abs),
+        ("Yield", yield_abs),
     ]
     max_abs = max(v for _, v in ranking)
+    if max_abs <= _DECOMP_FLOAT_EPS:
+        return "None", suppressed
     for family, score in ranking:
         if abs(score - max_abs) <= _DECOMP_FLOAT_EPS:
-            return family
-    return "Demand"
+            return family, suppressed
+    return "Demand", suppressed
+
+
+def _reallocate_minor_demand_residual_to_yield(
+    work: pd.DataFrame,
+    *,
+    demand_delta_pct: float,
+    minor_demand_threshold: float,
+    demand_zero_epsilon_pct: float,
+    yield_sim_present_mask: pd.Series | None,
+) -> None:
+    """Reclassify demand residual to yield under zero-demand and zero-CT conditions."""
+
+    if work.empty:
+        return
+
+    demand_delta_abs = _abs_or_zero(demand_delta_pct)
+    demand_zero_eps = max(_DECOMP_FLOAT_EPS, _abs_or_zero(demand_zero_epsilon_pct))
+    if demand_delta_abs > demand_zero_eps:
+        return
+
+    _ = minor_demand_threshold  # kept for backward-compatible function signature.
+    demand_vals = pd.to_numeric(work.get("demand_driven_qty", 0.0), errors="coerce").fillna(0.0)
+    ct_vals = pd.to_numeric(work.get("ct_driven_qty", 0.0), errors="coerce").fillna(0.0)
+    yield_vals = pd.to_numeric(work.get("yield_driven_qty", 0.0), errors="coerce").fillna(0.0)
+
+    realloc_mask = ct_vals.abs() <= _DECOMP_FLOAT_EPS
+    if yield_sim_present_mask is not None:
+        present = pd.Series(yield_sim_present_mask, index=work.index).fillna(False).astype(bool)
+        realloc_mask = realloc_mask & present
+
+    if not bool(realloc_mask.any()):
+        return
+
+    work.loc[realloc_mask, "yield_driven_qty"] = (
+        yield_vals.loc[realloc_mask] + demand_vals.loc[realloc_mask]
+    )
+    work.loc[realloc_mask, "demand_driven_qty"] = 0.0
 
 
 def _build_stream_decomposition(
     ct_month_records: Any,
     ct_aligned_yield_month_records: Any,
+    *,
+    demand_delta_pct: float,
+    minor_demand_threshold: float,
+    demand_zero_epsilon_pct: float = _DECOMP_FLOAT_EPS,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Build month/quarter decomposition table for one output stream."""
 
@@ -246,6 +319,7 @@ def _build_stream_decomposition(
                 "abs_ct_driven_qty",
                 "abs_yield_driven_qty",
                 "top_contributor_family",
+                "demand_residual_ignored_for_top_family",
             ]
         )
         return empty_month, empty_quarter
@@ -290,6 +364,7 @@ def _build_stream_decomposition(
                 "abs_ct_driven_qty",
                 "abs_yield_driven_qty",
                 "top_contributor_family",
+                "demand_residual_ignored_for_top_family",
             ]
         )
         return empty_month, empty_quarter
@@ -321,6 +396,9 @@ def _build_stream_decomposition(
     work = work.merge(y_agg, on="output_month", how="left")
 
     yield_missing_mask = work["new_sim_no_yield_qty"].isna() if "new_sim_no_yield_qty" in work.columns else None
+    yield_sim_present_mask = (
+        work["new_sim_no_yield_qty"].notna() if "new_sim_no_yield_qty" in work.columns else None
+    )
     for col in ["old_qty", "new_actual_qty", "new_sim_no_ct_qty", "ct_driven_qty"]:
         if col not in work.columns:
             work[col] = 0.0
@@ -341,6 +419,13 @@ def _build_stream_decomposition(
     work["yield_driven_qty"] = work["new_sim_no_ct_qty"] - work["new_sim_no_yield_qty"]
     work["demand_driven_qty"] = (
         work["new_actual_qty"] - work["old_qty"] - work["ct_driven_qty"] - work["yield_driven_qty"]
+    )
+    _reallocate_minor_demand_residual_to_yield(
+        work,
+        demand_delta_pct=demand_delta_pct,
+        minor_demand_threshold=minor_demand_threshold,
+        demand_zero_epsilon_pct=demand_zero_epsilon_pct,
+        yield_sim_present_mask=yield_sim_present_mask,
     )
 
     for col in [
@@ -386,6 +471,7 @@ def _build_stream_decomposition(
                 "abs_ct_driven_qty",
                 "abs_yield_driven_qty",
                 "top_contributor_family",
+                "demand_residual_ignored_for_top_family",
             ]
         )
         return month_table.reset_index(drop=True), quarter_table
@@ -418,36 +504,69 @@ def _build_stream_decomposition(
     quarter_table["abs_demand_driven_qty"] = quarter_table["demand_driven_qty"].abs()
     quarter_table["abs_ct_driven_qty"] = quarter_table["ct_driven_qty"].abs()
     quarter_table["abs_yield_driven_qty"] = quarter_table["yield_driven_qty"].abs()
-    quarter_table["top_contributor_family"] = quarter_table.apply(
-        lambda r: _select_top_family(
+    top_family_with_flag = quarter_table.apply(
+        lambda r: _select_top_family_with_demand_residual_guard(
             r.get("demand_driven_qty", 0.0),
             r.get("ct_driven_qty", 0.0),
             r.get("yield_driven_qty", 0.0),
+            demand_delta_pct=demand_delta_pct,
+            minor_demand_threshold=minor_demand_threshold,
+            demand_zero_epsilon_pct=demand_zero_epsilon_pct,
         ),
         axis=1,
     )
+    quarter_table["top_contributor_family"] = [str(x[0]) for x in top_family_with_flag]
+    quarter_table["demand_residual_ignored_for_top_family"] = [bool(x[1]) for x in top_family_with_flag]
     quarter_table["output_quarter"] = pd.to_numeric(quarter_table["output_quarter"], errors="coerce").astype("Int64")
     quarter_table = quarter_table.sort_values("output_quarter", kind="stable").reset_index(drop=True)
 
     return month_table.reset_index(drop=True), quarter_table
 
 
+def _apply_zero_demand_gate_to_classification(classification: dict[str, Any]) -> dict[str, Any]:
+    """Remove Demand from detected families and rebuild final family label."""
+
+    detected_raw = classification.get("detected_families", [])
+    detected = [str(x) for x in detected_raw] if isinstance(detected_raw, list) else []
+    detected = [fam for fam in detected if fam in {"Demand", "Yield", "CycleTime"} and fam != "Demand"]
+    if not detected:
+        final = "None"
+    elif len(detected) == 1:
+        final = detected[0]
+    else:
+        final = "Mixed"
+    return {"detected_families": detected, "final_driver_family": final}
+
+
 def _build_decomposition_payload(
     ct_shift: dict[str, Any],
     yield_sim: dict[str, Any],
     selected_case_quarter: int | None = None,
+    *,
+    demand_delta_pct: float = float("nan"),
+    minor_demand_threshold: float = 0.0,
+    demand_zero_epsilon_pct: float = _DECOMP_FLOAT_EPS,
 ) -> dict[str, Any]:
     soic_month, soic_quarter = _build_stream_decomposition(
         ct_shift.get("ct_soic_month_table", []),
         yield_sim.get("yield_soic_month_table_ct_aligned", []),
+        demand_delta_pct=demand_delta_pct,
+        minor_demand_threshold=minor_demand_threshold,
+        demand_zero_epsilon_pct=demand_zero_epsilon_pct,
     )
     cowos_month, cowos_quarter = _build_stream_decomposition(
         ct_shift.get("ct_cowos_month_table", []),
         yield_sim.get("yield_cowos_month_table_ct_aligned", []),
+        demand_delta_pct=demand_delta_pct,
+        minor_demand_threshold=minor_demand_threshold,
+        demand_zero_epsilon_pct=demand_zero_epsilon_pct,
     )
     ivr_month, ivr_quarter = _build_stream_decomposition(
         ct_shift.get("ct_ivr_month_table", []),
         yield_sim.get("yield_ivr_month_table_ct_aligned", []),
+        demand_delta_pct=demand_delta_pct,
+        minor_demand_threshold=minor_demand_threshold,
+        demand_zero_epsilon_pct=demand_zero_epsilon_pct,
     )
 
     soic_top_map = {
@@ -465,6 +584,21 @@ def _build_decomposition_payload(
         for _, r in ivr_quarter.iterrows()
         if pd.notna(r.get("output_quarter"))
     }
+    soic_demand_residual_ignored_map = {
+        str(int(r["output_quarter"])): True
+        for _, r in soic_quarter.iterrows()
+        if pd.notna(r.get("output_quarter")) and bool(r.get("demand_residual_ignored_for_top_family", False))
+    }
+    cowos_demand_residual_ignored_map = {
+        str(int(r["output_quarter"])): True
+        for _, r in cowos_quarter.iterrows()
+        if pd.notna(r.get("output_quarter")) and bool(r.get("demand_residual_ignored_for_top_family", False))
+    }
+    ivr_demand_residual_ignored_map = {
+        str(int(r["output_quarter"])): True
+        for _, r in ivr_quarter.iterrows()
+        if pd.notna(r.get("output_quarter")) and bool(r.get("demand_residual_ignored_for_top_family", False))
+    }
 
     warnings: list[str] = []
     if soic_month.empty:
@@ -475,13 +609,20 @@ def _build_decomposition_payload(
         warnings.append("IVR decomposition unavailable for this case/window.")
     if not bool(yield_sim.get("yield_sim_enabled", False)):
         warnings.append("Yield simulation disabled; decomposition uses zero yield contribution baseline.")
+    if soic_demand_residual_ignored_map or cowos_demand_residual_ignored_map or ivr_demand_residual_ignored_map:
+        warnings.append(
+            "Demand delta is 0; demand-driven quantities are excluded from top-contributor labeling."
+        )
 
     formula_trace = [
         "ct_driven_qty(month) = new_actual_qty(month) - new_sim_no_ct_qty(month)",
         "yield_driven_qty(month) = new_sim_no_ct_qty(month) - new_sim_no_yield_qty(month)",
         "demand_driven_qty(month) = new_actual_qty(month) - old_qty(month) - ct_driven_qty(month) - yield_driven_qty(month)",
+        "when demand delta is 0 and CT contribution is 0, demand residual is reassigned to yield",
         "quarter top contributor = argmax(abs(demand_driven_qty), abs(ct_driven_qty), abs(yield_driven_qty))",
         "quarter tie-break precedence: Demand > CycleTime > Yield",
+        "quarter top contributor = None when all absolute contributors are zero (within epsilon)",
+        "when demand delta is 0, demand-driven quantities are ignored for top-contributor labeling",
     ]
 
     compute_scope = str(ct_shift.get("simulation_window_mode", "unknown") or "unknown")
@@ -497,6 +638,9 @@ def _build_decomposition_payload(
         "decomp_soic_top_contributor_by_quarter": soic_top_map,
         "decomp_cowos_top_contributor_by_quarter": cowos_top_map,
         "decomp_ivr_top_contributor_by_quarter": ivr_top_map,
+        "decomp_soic_demand_residual_ignored_by_quarter": soic_demand_residual_ignored_map,
+        "decomp_cowos_demand_residual_ignored_by_quarter": cowos_demand_residual_ignored_map,
+        "decomp_ivr_demand_residual_ignored_by_quarter": ivr_demand_residual_ignored_map,
         "decomp_compute_scope": compute_scope,
         "decomp_scope_invariant_by_psf": bool(scope_invariant),
         "decomp_selected_case_quarter": int(selected_case_quarter) if selected_case_quarter is not None else None,
@@ -674,6 +818,7 @@ def _build_case_discrepancy_evidence(
         "ct_rule_triggered": False,
         "yield_rule_triggered": False,
         "demand_rule_triggered": False,
+        "demand_zero_gate_applied": False,
         "timing_shift_detected": False,
         "old_soic_egu": float("nan"),
         "new_soic_egu": float("nan"),
@@ -762,6 +907,9 @@ def _build_case_discrepancy_evidence(
         "decomp_soic_top_contributor_by_quarter": {},
         "decomp_cowos_top_contributor_by_quarter": {},
         "decomp_ivr_top_contributor_by_quarter": {},
+        "decomp_soic_demand_residual_ignored_by_quarter": {},
+        "decomp_cowos_demand_residual_ignored_by_quarter": {},
+        "decomp_ivr_demand_residual_ignored_by_quarter": {},
         "decomp_compute_scope": "unknown",
         "decomp_scope_invariant_by_psf": False,
         "decomp_selected_case_quarter": None,
@@ -849,10 +997,18 @@ def run_rca_for_case(
         case_quarter_basis=case_quarter_basis,
         ct_simulated_new_window=ct_simulated_new_window,
     )
+    try:
+        demand_delta_pct = float(signals.get("demand_delta_pct", float("nan")))
+    except (TypeError, ValueError):
+        demand_delta_pct = float("nan")
+
     decomposition = _build_decomposition_payload(
         ct_shift,
         yield_sim,
         selected_case_quarter=quarter_code,
+        demand_delta_pct=demand_delta_pct,
+        minor_demand_threshold=float(getattr(config, "minor_contribution_threshold_qty", 0.0)),
+        demand_zero_epsilon_pct=float(getattr(config, "demand_zero_epsilon_pct", _DECOMP_FLOAT_EPS)),
     )
 
     demand_rule = detect_demand_driver(signals, ct_compare, yield_info_case, config)
@@ -867,6 +1023,7 @@ def run_rca_for_case(
     contribution_ct_context["_case_quarter_code"] = quarter_code
     contribution_ct_context["_case_quarter_basis"] = case_data.get("case_quarter_basis", case_quarter_basis)
     contribution = quantify_total_contributions(signals, contribution_ct_context, config)
+    demand_zero_gate_applied = bool(contribution.get("demand_zero_gate_applied", False))
     pure_demand_override_applied = bool(demand_rule.get("is_pure_demand", False))
     if pure_demand_override_applied:
         contribution = apply_pure_demand_override(signals, contribution)
@@ -877,12 +1034,17 @@ def run_rca_for_case(
         ct_shift["shift_from_quarter"] = None
         ct_shift["shift_to_quarter"] = None
 
+    if demand_zero_gate_applied:
+        classification = _apply_zero_demand_gate_to_classification(classification)
+
     basis_scoped_classification = _classify_family_from_contribution_for_basis(
         contribution,
         case_quarter_basis=case_data.get("case_quarter_basis", case_quarter_basis),
     )
     if basis_scoped_classification is not None:
         classification = basis_scoped_classification
+    if demand_zero_gate_applied:
+        classification = _apply_zero_demand_gate_to_classification(classification)
 
     stage_hints = {
         "Demand": "demand",
@@ -895,6 +1057,7 @@ def run_rca_for_case(
         stage_hints=stage_hints,
         config=config,
         case_quarter_basis=case_data.get("case_quarter_basis", case_quarter_basis),
+        demand_delta_pct=demand_delta_pct,
     )
 
     events: list[dict[str, Any]] = []
@@ -960,6 +1123,13 @@ def run_rca_for_case(
         demand_rule.get("no_yield_change", not yield_info_case.get("yield_changed", False))
     )
     evidence["pure_demand_override_applied"] = pure_demand_override_applied
+    evidence["demand_zero_gate_applied"] = bool(
+        demand_zero_gate_applied
+        or is_effective_zero_demand_change(
+            signals,
+            epsilon_pct=float(getattr(config, "demand_zero_epsilon_pct", 1e-9)),
+        )
+    )
     evidence["changed_ct_fields"] = ct_compare.get("changed_ct_fields", [])
     evidence["changed_ct_stages"] = ct_compare.get("changed_ct_stages", [])
     evidence["changed_yield_fields"] = yield_info_case.get("changed_yield_fields", [])
@@ -1310,6 +1480,9 @@ def run_rca_for_all_flagged_cases(
         "decomp_soic_top_contributor_by_quarter",
         "decomp_cowos_top_contributor_by_quarter",
         "decomp_ivr_top_contributor_by_quarter",
+        "decomp_soic_demand_residual_ignored_by_quarter",
+        "decomp_cowos_demand_residual_ignored_by_quarter",
+        "decomp_ivr_demand_residual_ignored_by_quarter",
         "decomp_compute_scope",
         "decomp_scope_invariant_by_psf",
         "decomp_selected_case_quarter",

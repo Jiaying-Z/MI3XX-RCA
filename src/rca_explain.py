@@ -68,6 +68,37 @@ def _fmt_map(value: Any) -> str:
     return str(value)
 
 
+def _truthy_quarter_keys(value: Any) -> list[str]:
+    if value is None:
+        return []
+    payload = value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            payload = json.loads(text)
+        except Exception:
+            return []
+    if not isinstance(payload, dict):
+        return []
+
+    out: list[str] = []
+    for key, raw in payload.items():
+        flag = False
+        if isinstance(raw, bool):
+            flag = raw
+        elif isinstance(raw, (int, float)):
+            flag = bool(raw)
+        elif isinstance(raw, str):
+            flag = raw.strip().lower() in {"1", "true", "yes", "y"}
+        else:
+            flag = bool(raw)
+        if flag:
+            out.append(str(key))
+    return sorted(out)
+
+
 def build_explanation(
     psf: str,
     quarter_code: int,
@@ -90,6 +121,15 @@ def build_explanation(
     is_soic_focus = case_basis == "soic_output_quarter"
     is_cowos_focus = case_basis == "cowos_output_quarter"
     is_ivr_focus = case_basis == "ivr_output_quarter"
+    soic_residual_ignored_quarters = _truthy_quarter_keys(
+        evidence.get("decomp_soic_demand_residual_ignored_by_quarter")
+    )
+    cowos_residual_ignored_quarters = _truthy_quarter_keys(
+        evidence.get("decomp_cowos_demand_residual_ignored_by_quarter")
+    )
+    ivr_residual_ignored_quarters = _truthy_quarter_keys(
+        evidence.get("decomp_ivr_demand_residual_ignored_by_quarter")
+    )
 
     lines: list[str] = [
         f"Product: {psf}",
@@ -143,6 +183,14 @@ def build_explanation(
                     f"- Decomposition top contributor by SOIC output quarter: "
                     f"{_fmt_map(evidence.get('decomp_soic_top_contributor_by_quarter'))}."
                 ),
+                (
+                    "- Decomposition labeling note: demand delta is 0%; "
+                    "small demand-driven qty with CT-driven=0 is treated as simulation residual "
+                    f"and ignored for top-contributor family at SOIC output quarter(s): "
+                    f"{_fmt_list(soic_residual_ignored_quarters)}."
+                )
+                if soic_residual_ignored_quarters
+                else "",
             ]
         )
     elif is_cowos_focus:
@@ -186,6 +234,14 @@ def build_explanation(
                     f"- Decomposition top contributor by COWOS output quarter: "
                     f"{_fmt_map(evidence.get('decomp_cowos_top_contributor_by_quarter'))}."
                 ),
+                (
+                    "- Decomposition labeling note: demand delta is 0%; "
+                    "small demand-driven qty with CT-driven=0 is treated as simulation residual "
+                    f"and ignored for top-contributor family at COWOS output quarter(s): "
+                    f"{_fmt_list(cowos_residual_ignored_quarters)}."
+                )
+                if cowos_residual_ignored_quarters
+                else "",
             ]
         )
     elif is_ivr_focus:
@@ -223,6 +279,14 @@ def build_explanation(
                     f"- Decomposition top contributor by IVR output quarter: "
                     f"{_fmt_map(evidence.get('decomp_ivr_top_contributor_by_quarter'))}."
                 ),
+                (
+                    "- Decomposition labeling note: demand delta is 0%; "
+                    "small demand-driven qty with CT-driven=0 is treated as simulation residual "
+                    f"and ignored for top-contributor family at IVR output quarter(s): "
+                    f"{_fmt_list(ivr_residual_ignored_quarters)}."
+                )
+                if ivr_residual_ignored_quarters
+                else "",
             ]
         )
     else:
@@ -291,8 +355,34 @@ def build_explanation(
                     f"- Decomposition top contributor by COWOS output quarter: "
                     f"{_fmt_map(evidence.get('decomp_cowos_top_contributor_by_quarter'))}."
                 ),
+                (
+                    "- Decomposition labeling note (SOIC): demand delta is 0%; "
+                    "small demand-driven qty with CT-driven=0 is treated as simulation residual "
+                    f"and ignored for top-contributor family at output quarter(s): "
+                    f"{_fmt_list(soic_residual_ignored_quarters)}."
+                )
+                if soic_residual_ignored_quarters
+                else "",
+                (
+                    "- Decomposition labeling note (COWOS): demand delta is 0%; "
+                    "small demand-driven qty with CT-driven=0 is treated as simulation residual "
+                    f"and ignored for top-contributor family at output quarter(s): "
+                    f"{_fmt_list(cowos_residual_ignored_quarters)}."
+                )
+                if cowos_residual_ignored_quarters
+                else "",
             ]
         )
+
+    if ivr_residual_ignored_quarters and not is_ivr_focus:
+        lines.append(
+            "- Decomposition labeling note (IVR): demand delta is 0%; "
+            "small demand-driven qty with CT-driven=0 is treated as simulation residual "
+            f"and ignored for top-contributor family at output quarter(s): "
+            f"{_fmt_list(ivr_residual_ignored_quarters)}."
+        )
+
+    lines = [line for i, line in enumerate(lines) if line or i == 6]
 
     if bool(evidence.get("pure_demand_override_applied", False)):
         lines.append(

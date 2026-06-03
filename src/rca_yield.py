@@ -32,6 +32,7 @@ _YIELD_WEEKLY_SIGNAL_FIELDS: tuple[tuple[str, str], ...] = (
     ("Interposer", "yield_interposer_bump"),
     ("Interposer", "interposer_ndpw"),
     ("SOIC", "yield_soic_aggregated"),
+    ("SOIC", "slice_per_wafer"),
     ("SOIC", "soic_ndpw"),
     ("Substrate", "substrate_yield"),
     ("IVR", "yield_ivr"),
@@ -52,6 +53,7 @@ _YIELD_BASELINE_FIELDS: tuple[str, ...] = (
     "yield_os",
     "yield_cow",
     "yield_soic_aggregated",
+    "slice_per_wafer",
     "yield_interposer_bump",
     "interposer_ndpw",
     "substrate_yield",
@@ -71,6 +73,7 @@ _YIELD_STAGE_BY_FIELD: dict[str, str] = {
     "yield_os": "os",
     "yield_cow": "cow",
     "yield_soic_aggregated": "soic",
+    "slice_per_wafer": "soic",
     "soic_ndpw": "soic",
     "yield_interposer_bump": "interposer",
     "interposer_ndpw": "interposer",
@@ -568,7 +571,7 @@ def _simulate_row_no_yield_change(
             next_soic_req = _ceil_qty(sim_cowos / y_soic)
             if not is_nan(next_soic_req):
                 sim_soic_req = next_soic_req
-                slice_per_wafer = _to_float(row.get("slice_per_wafer"))
+                slice_per_wafer = _pick_stage_value("slice_per_wafer")
                 soic_ndpw = _pick_stage_value("soic_ndpw")
                 if _is_valid_positive(slice_per_wafer) and _is_valid_positive(soic_ndpw):
                     sim_soic_wafer = float(sim_soic_req * slice_per_wafer / soic_ndpw)
