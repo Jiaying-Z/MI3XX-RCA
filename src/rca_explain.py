@@ -158,9 +158,13 @@ def build_explanation(
                 (
                     f"- Changed CT fields: {_fmt_list(evidence.get('changed_ct_fields'))}; "
                     f"Changed CT stages: {_fmt_list(evidence.get('ct_changed_stages'))}; "
-                    f"SOIC={evidence.get('ct_impacts_soic')}; "
-                    f"Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}; "
-                    f"Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
+                    f"SOIC={evidence.get('ct_impacts_soic')}."
+                ),
+                (
+                    f"- Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}."
+                ),
+                (
+                    f"- Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
                 ),
                 (
                     f"- CT stage delta weeks: {_fmt_list(evidence.get('ct_stage_delta_weeks_json'))}."
@@ -209,9 +213,13 @@ def build_explanation(
                 (
                     f"- Changed CT fields: {_fmt_list(evidence.get('changed_ct_fields'))}; "
                     f"Changed CT stages: {_fmt_list(evidence.get('ct_changed_stages'))}; "
-                    f"Interposer={evidence.get('ct_impacts_interposer')}; "
-                    f"Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}; "
-                    f"Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
+                    f"Interposer={evidence.get('ct_impacts_interposer')}."
+                ),
+                (
+                    f"- Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}."
+                ),
+                (
+                    f"- Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
                 ),
                 (
                     f"- CT stage delta weeks: {_fmt_list(evidence.get('ct_stage_delta_weeks_json'))}."
@@ -254,9 +262,13 @@ def build_explanation(
                 (
                     f"- Changed CT fields: {_fmt_list(evidence.get('changed_ct_fields'))}; "
                     f"Changed CT stages: {_fmt_list(evidence.get('ct_changed_stages'))}; "
-                    f"IVR={evidence.get('ct_impacts_ivr')}; "
-                    f"Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}; "
-                    f"Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
+                    f"IVR={evidence.get('ct_impacts_ivr')}."
+                ),
+                (
+                    f"- Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}."
+                ),
+                (
+                    f"- Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
                 ),
                 (
                     f"- CT stage delta weeks: {_fmt_list(evidence.get('ct_stage_delta_weeks_json'))}."
@@ -307,9 +319,13 @@ def build_explanation(
                     f"- Changed CT fields: {_fmt_list(evidence.get('changed_ct_fields'))}; "
                     f"Changed CT stages: {_fmt_list(evidence.get('ct_changed_stages'))}; "
                     f"CT impacts: SOIC={evidence.get('ct_impacts_soic')}, "
-                    f"Interposer={evidence.get('ct_impacts_interposer')}; "
-                    f"Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}; "
-                    f"Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
+                    f"Interposer={evidence.get('ct_impacts_interposer')}."
+                ),
+                (
+                    f"- Changed yield fields: {_fmt_list(evidence.get('changed_yield_fields'))}."
+                ),
+                (
+                    f"- Changed yield weeks: {_fmt_list(evidence.get('changed_yield_weeks'))}."
                 ),
                 (
                     f"- CT stage delta weeks: {_fmt_list(evidence.get('ct_stage_delta_weeks_json'))}."

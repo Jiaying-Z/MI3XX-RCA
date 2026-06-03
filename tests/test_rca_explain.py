@@ -82,9 +82,17 @@ class TestRCAExplainFormatting(unittest.TestCase):
                 self.assertNotIn("Yield simulation detection scope:", explanation)
                 self.assertNotIn("Decomposition formulas:", explanation)
                 self.assertTrue(any(line.startswith("- CT stage delta weeks:") for line in lines))
+                self.assertTrue(any(line.startswith("- Changed yield fields:") for line in lines))
+                self.assertTrue(any(line.startswith("- Changed yield weeks:") for line in lines))
                 self.assertFalse(
                     any(
                         ("Changed CT fields:" in line and "CT stage delta weeks:" in line)
+                        for line in lines
+                    )
+                )
+                self.assertFalse(
+                    any(
+                        ("Changed yield fields:" in line and "Changed yield weeks:" in line)
                         for line in lines
                     )
                 )

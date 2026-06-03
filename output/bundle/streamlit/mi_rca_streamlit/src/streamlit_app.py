@@ -162,6 +162,54 @@ def _show_dataframe(data: Any, *, use_container_width: bool = True, **kwargs: An
     st.dataframe(data, use_container_width=use_container_width, **kwargs)
 
 
+_DEV_MODE_ENABLED_SESSION_KEY = "dev_mode_enabled"
+_DEV_MODE_PASSWORD_INPUT_SESSION_KEY = "dev_mode_password_input"
+
+
+def _get_dev_mode_password() -> str:
+    """Read developer mode password from Streamlit secrets."""
+
+    try:
+        value = st.secrets.get("dev_mode_password", "")
+    except Exception:
+        return ""
+    return str(value).strip()
+
+
+def _is_dev_mode_enabled() -> bool:
+    return bool(st.session_state.get(_DEV_MODE_ENABLED_SESSION_KEY, False))
+
+
+def _render_dev_access_control() -> None:
+    """Render secret-gated developer access controls in sidebar."""
+
+    dev_password = _get_dev_mode_password()
+    if not dev_password:
+        st.session_state[_DEV_MODE_ENABLED_SESSION_KEY] = False
+        return
+
+    with st.expander("Developer Access", expanded=False):
+        if _is_dev_mode_enabled():
+            st.success("Developer mode enabled for this session.")
+            if st.button("Disable Developer Mode", key="disable_dev_mode_button"):
+                st.session_state[_DEV_MODE_ENABLED_SESSION_KEY] = False
+                st.rerun()
+            return
+
+        st.caption("Internal diagnostic sections are hidden by default.")
+        entered_password = st.text_input(
+            "Developer password",
+            type="password",
+            key=_DEV_MODE_PASSWORD_INPUT_SESSION_KEY,
+        )
+        if st.button("Enable Developer Mode", key="enable_dev_mode_button"):
+            if entered_password == dev_password:
+                st.session_state[_DEV_MODE_ENABLED_SESSION_KEY] = True
+                st.rerun()
+            else:
+                st.error("Invalid developer password.")
+
+
 def _extract_file_stem(file_name: str | None, fallback: str) -> str:
     if not file_name:
         return fallback
@@ -811,6 +859,7 @@ def _render_ct_simulation_detail(
 ) -> None:
     """Render detailed CT simulation tables for one selected RCA case."""
 
+    dev_mode = _is_dev_mode_enabled()
     if show_header:
         st.markdown("**CT Simulation Detail**")
     stage_df = _payload_to_df(case_row.get("ct_stage_snapshot_json"))
@@ -879,13 +928,16 @@ def _render_ct_simulation_detail(
                 _show_dataframe(row_sample_df, use_container_width=True)
 
         if focus_mode == "all":
-            st.markdown("Calculation Logic")
             formula_payload = _parse_json_payload(case_row.get("ct_formula_trace_json"), [])
-            if isinstance(formula_payload, list) and formula_payload:
-                for line in formula_payload:
-                    st.write(f"- {line}")
-            else:
-                st.info("No CT formula trace available.")
+            if dev_mode:
+                st.markdown("Calculation Logic")
+                if isinstance(formula_payload, list) and formula_payload:
+                    for line in formula_payload:
+                        st.write(f"- {line}")
+                else:
+                    st.info("No CT formula trace available.")
+            elif isinstance(formula_payload, list) and formula_payload:
+                st.caption("Calculation logic is available for internal diagnostics.")
 
     if include_stage_snapshot and (not stage_df.empty):
         st.download_button(
@@ -928,6 +980,7 @@ def _render_yield_simulation_detail(
 ) -> None:
     """Render detailed yield no-change simulation tables for one selected RCA case."""
 
+    dev_mode = _is_dev_mode_enabled()
     st.markdown("**Yield No-Change Simulation Detail**")
 
     changed_fields = case_row.get("yield_sim_changed_fields")
@@ -1015,9 +1068,12 @@ def _render_yield_simulation_detail(
 
     formula_payload = _parse_json_payload(case_row.get("yield_sim_formula_trace_json"), [])
     if isinstance(formula_payload, list) and formula_payload:
-        st.markdown("Calculation Logic")
-        for line in formula_payload:
-            st.write(f"- {line}")
+        if dev_mode:
+            st.markdown("Calculation Logic")
+            for line in formula_payload:
+                st.write(f"- {line}")
+        else:
+            st.caption("Calculation logic is available for internal diagnostics.")
 
     if (focus_mode in {"all", "soic"}) and (not soic_month_df.empty):
         st.download_button(
@@ -1052,6 +1108,7 @@ def _render_decomposition_detail(
 ) -> None:
     """Render CT+Yield+Demand decomposition detail tables."""
 
+    dev_mode = _is_dev_mode_enabled()
     st.markdown("**CT+Yield+Demand Decomposition Detail**")
 
     soic_month_full_df = _payload_to_df(case_row.get("decomp_soic_month_table_json"))
@@ -1134,16 +1191,28 @@ def _render_decomposition_detail(
     if focus_mode == "soic":
         st.markdown("SOIC Output-Month Decomposition")
         _show_dataframe(soic_month_df, use_container_width=True)
+        if dev_mode:
+            st.caption("Methodology / Formula Trace is available below for developer diagnostics.")
+        else:
+            st.caption("Methodology details are available for internal diagnostics.")
         st.markdown("SOIC Output-Quarter Decomposition")
         _show_dataframe(soic_quarter_df, use_container_width=True)
     elif focus_mode == "cowos":
         st.markdown("COWOS Output-Month Decomposition")
         _show_dataframe(cowos_month_df, use_container_width=True)
+        if dev_mode:
+            st.caption("Methodology / Formula Trace is available below for developer diagnostics.")
+        else:
+            st.caption("Methodology details are available for internal diagnostics.")
         st.markdown("COWOS Output-Quarter Decomposition")
         _show_dataframe(cowos_quarter_df, use_container_width=True)
     elif focus_mode == "ivr":
         st.markdown("IVR Output-Month Decomposition")
         _show_dataframe(ivr_month_df, use_container_width=True)
+        if dev_mode:
+            st.caption("Methodology / Formula Trace is available below for developer diagnostics.")
+        else:
+            st.caption("Methodology details are available for internal diagnostics.")
         st.markdown("IVR Output-Quarter Decomposition")
         _show_dataframe(ivr_quarter_df, use_container_width=True)
     else:
@@ -1158,6 +1227,10 @@ def _render_decomposition_detail(
             st.markdown("IVR Output-Month Decomposition")
             _show_dataframe(ivr_month_df, use_container_width=True)
 
+        if dev_mode:
+            st.caption("Methodology / Formula Trace is available below for developer diagnostics.")
+        else:
+            st.caption("Methodology details are available for internal diagnostics.")
         q1, q2, q3 = st.columns(3)
         with q1:
             st.markdown("SOIC Output-Quarter Decomposition")
@@ -1188,9 +1261,10 @@ def _render_decomposition_detail(
 
     formula_payload = _parse_json_payload(case_row.get("decomp_formula_trace_json"), [])
     if isinstance(formula_payload, list) and formula_payload:
-        st.markdown("Calculation Logic")
-        for line in formula_payload:
-            st.write(f"- {line}")
+        if dev_mode:
+            with st.expander("Methodology / Formula Trace", expanded=False):
+                for line in formula_payload:
+                    st.write(f"- {line}")
 
     if (focus_mode in {"all", "soic"}) and (not soic_quarter_df.empty):
         st.download_button(
@@ -1999,7 +2073,8 @@ def _render_rca_results_view(
                 "COWOS decomposition in both Adjacent and Full history windows. "
                 f"Fallback rows: {fallback_count}."
             )
-    _show_dataframe(view_df.loc[:, key_cols + [c for c in view_df.columns if c not in key_cols]], use_container_width=True)
+    with st.expander("RCA Results Table", expanded=False):
+        _show_dataframe(view_df.loc[:, key_cols + [c for c in view_df.columns if c not in key_cols]], use_container_width=True)
 
     st.download_button(
         "Download RCA evidence CSV",
@@ -2607,6 +2682,7 @@ def main() -> None:
 
         old_report_name = st.text_input("Old report label", value="old_report")
         new_report_name = st.text_input("New report label", value="new_report")
+        _render_dev_access_control()
 
     col_left, col_right = st.columns(2)
     with col_left:
